@@ -10,11 +10,11 @@ pnpm add modvia
 
 ## 模块入口与分层导出
 
-包提供三个零外部依赖的子路径入口，元操作按领域主体收纳为命名空间，高频数据形态构造器保持直接导入：
+包提供三个职责分明、零外部依赖的子路径入口：
 
-- `modvia`：完整主入口，导出领域模型主体（`Model`、`Alias`）与全部核心编解码能力。
-- `modvia/codec`：纯粹的值级双向编解码底座，导出主体命名空间（`Codec`、`Field`、`ValidationError`）、0 阶原始标量（`string`、`number`、`int`、`bigint`、`boolean`、`unknown`、`literal`、`isoDateTime`）与 1 阶容器（`arrayOf`、`tupleOf`、`recordOf`）。
-- `modvia/formats`：按需 Tree-shaking 的领域格式与 JSON 文本原语（`uuid`、`email`、`url`、`ipv4`、`ipv6`、`isoDate`、`isoTime`、`jsonString`、`jsonOf`），不引入时零体积开销。
+- `modvia`：面向业务应用的一站式主入口，导出领域模型主体（`Model`、`Alias`）、编解码核心（`Codec`、`Field`、`ValidationError`）、全部 0 阶原始标量（`string`、`number`、`int`、`bigint`、`boolean`、`literal`、`unknown`、`isoDateTime`）与 1 阶值容器（`arrayOf`、`tupleOf`、`recordOf`）。
+- `modvia/codec`：零具体原语体积开销的纯粹编解码内核与扩展 SDK 入口，仅导出 `Codec`、`Field`、`ValidationError` 及扩展类型定义，供生态适配包（如 `@modvia/zod`）或独立自定义原语库消费。
+- `modvia/formats`：按需 Tree-shaking 的领域格式与 JSON 文本原语（`uuid`、`email`、`url`、`ipv4`、`ipv6`、`isoDate`、`isoTime`、`jsonString`、`jsonOf` 及 `JsonValue` / `JsonCompatible`），不引入时零体积开销。
 
 ## 定义模型与双向转换
 
@@ -62,8 +62,8 @@ const dto: UserDTO = User.encode(user);
 // }
 ```
 
-- 解码只接受普通对象，默认自动剥离未声明的外部属性；调用 `User.strict()` 可派生遇到当前层未知属性即报 `object.unknown_key` 的单层严格模型（`strict` 策略在后续 `pick` / `omit` / `partial` / `extend` 派生时自动保留）。
-- `UserData` 的属性推导为只读类型，编解码每次均返回新对象容器。
+- 解码只接受普通对象，默认忽略未声明的外部属性并返回全新普通业务数据对象（`InferData` 字段推导为静态 `readonly`）；调用 `User.strict()` 可派生遇到当前层未知属性即报 `object.unknown_key` 的单层严格模型（`strict` 与模型级 `alias` 策略在后续 `pick` / `omit` / `partial` / `extend` 派生时自动继承）。
+- 编码端遵循一步规范化律：即使手工构造的业务对象带有未裁剪空白（如 `{ name: "  林舟  " }`），`encode` 也会先完成同类型规范化再校验长度/正则并写出规范 DTO。
 - 嵌套模型本身就是标准 `Codec`，可直接作为字段、放入数组或继续调用 `.alias()` / `.optional()` / `.nullable()` / `.describe()`。
 
 ## 2×2 执行矩阵与错误处理
@@ -71,7 +71,7 @@ const dto: UserDTO = User.encode(user);
 所有值级 `Codec` 与 `Model` 统一提供两组正交执行接口，并各自配备不抛异常的 `safe*` 判别结果变体（`Field` 纯粹表示对象属性槽位，若需单独执行其底层值规则请读取 `field.codec`）：
 
 - **`parse(unknown)` / `dump(unknown)`（含 `safeParse` / `safeDump`）**：面向未知或动态边界输入（如原始 JSON 响应、未定型的表单草稿或中间件载荷），运行时验明正身并执行正向解析或反向输出。
-- **`decode(Encoded)` / `encode(T)`（含 `safeDecode` / `safeEncode`）**：对称强契约原语，在编译期锁死 `Encoded`（如 SDK 生成的 `DTO`）与业务类型 `T` 并提供字段补全，运行时仍完整执行校验。
+- **`decode(Encoded)` / `encode(T)`（含 `safeDecode` / `safeEncode`）**：双端严格不变的强契约原语，在编译期锁死 `Encoded` 与业务类型 `T` 并提供字段补全，运行时仍完整执行零信任校验。
 
 ```ts
 import { ValidationError } from "modvia";
@@ -95,7 +95,7 @@ try {
 - 编码失败时，`issue.path` 使用模型业务键名与数组下标（如 `[1, "createdAt"]`）。
 - 所有 `Codec` 与 `Model` 均内置 `StandardSchemaV1`（`~standard`），可直接传入支持 Standard Schema 的表单与服务端框架。
 
-## 字段映射、哨兵值与数组容器
+## 字段映射、哨兵值与容器原语
 
 标量、容器与嵌套模型均支持不可变链式派生：
 
@@ -119,44 +119,54 @@ Product.encode({ ...product, tags: [null, "夏季"] });
 // { product_code: "A-01", stock: "unlimited", labels: [null, "夏季"] }
 ```
 
-- `string()`：通过 `.trim()`、`.minLength(n)`、`.maxLength(n)`、`.length(n)`、`.nonEmpty()`、`.pattern(re)` 不可变链式派生（归并状态后始终先 `trim` 再守卫长度与正则；`.pattern()` 自动剥离全局 `g` 标志并拒绝改变锚点语义的粘滞 `y` 标志）。
-- `number()`、`int()` 与 `bigint()`：分别校验有限浮点数、安全整数与原生大整数，统一支持 `.min(n)`、`.max(n)`、`.gt(n)`、`.lt(n)`、`.positive()`、`.nonNegative()`、`.negative()`、`.nonPositive()` 链式派生，定义期立即拦截空区间，并可通过 `.fromString()` 切换为严格收敛的字符串外部表示（与区间方法调用顺序无关）。
-- `boolean()`：校验原生布尔值；调用 `.fromString()` 切换为布尔文本编解码器（`Codec<boolean, string>`），并支持 `.tokens(truthy, falsy)` 与 `.caseSensitive()` 链式派生。
-- `.alias(name)`：指定父对象双向读写该字段时使用的外部键别名；同一模型内的外部键名不能重复。
-- `.or(...literals)` 与 `.nullable()`：将一个或多个原始字面量作为哨兵值加入取值范围，编解码两端均按 `Object.is` 优先短路匹配。
-- `.optional()`、`.required()` 与 `.default(provider)`：`.optional()` 允许父对象省略该键；`.default(...)` 在父对象解码缺键时填入业务默认值（DTO 侧键可选、模型侧键必填，对象或数组默认值须传入工厂函数 `() => value`）。显式传入 `{ sku: undefined }` 时键已存在，是否允许 `undefined` 取决于是否声明了 `.or(undefined)`。
-- `arrayOf(elementCodec)` 与 `tupleOf(...codecs)`：分别编解码不定长同构数组（支持 `.minLength(n)`、`.maxLength(n)`、`.length(n)`、`.nonEmpty()` 链式派生）与定长异构元组；元素参数仅接受值级 `Codec`，编译期与定义期拒绝带 `.alias()` 或 `.optional()` 的 `Field`（可通过 `someField.codec` 提取纯值规则）。
-- `recordOf(valueCodec)` 与 `recordOf(keyCodec, valueCodec)`：编解码键名动态的普通对象字典（如按语言代码或实体 ID 索引的映射表），错误路径保留对应键名。
-- `literal(...values)` 与 `unknown()`：分别表达多类型精确字面量匹配以及显式原样透传的动态载荷。
-- `.describe(description)`：在 `Codec`、`Field` 或 `Model` 上附加静态文档说明（在内禀自有态与属性态上均保留原有方法与顺序无关性），零运行时校验开销并由 `@modvia/json-schema` 自动导出为 `"description"`。
+- `string()`：通过 `.trim()`、`.minLength(n)`、`.maxLength(n)`、`.length(n)`、`.nonEmpty()`、`.pattern(re)` 链式派生；长度约束多次调用按区间交集单调收紧，内核始终先 `trim` 再守卫长度与正则；`.pattern()` 自动剥离全局 `g` 标志并拒绝粘滞 `y` 标志。
+- `number()`、`int()` 与 `bigint()`：分别校验有限浮点数（双端 `-0 → 0` 归一）、安全整数（`-0 → 0`）与原生大整数，支持 `.min(n)`、`.max(n)`、`.gt(n)`、`.lt(n)`、`.positive()`、`.nonNegative()`、`.negative()`、`.nonPositive()` 单调区间交集收紧，定义期立即拦截空区间，并可通过 `.fromString()` 切换为严格收敛的字符串外部表示。
+- `boolean()`：校验原生布尔值；调用 `.fromString()` 切换为布尔文本编解码器（`Codec<boolean, string>`），支持 `.tokens(truthy, falsy)` 与 `.caseSensitive()`。
+- `literal(...values)`、`.or(...literals)` 与 `.nullable()`：接受有限标量字面量（`string | number | boolean | null`，定义期拒绝 `undefined`、`NaN`、`±Infinity` 并将 `-0` 归一为 `0`），编解码两端均按 `Object.is` 优先匹配。
+- `.optional()`、`.required()` 与 `.default(provider)`：
+  - `.optional()` 在解码与编码两端均将缺键与 `{ key: undefined }` 统一视为属性缺席并省略输出键（天然兼容 ES2022 `class` 可选属性、未填表单草稿与 `exactOptionalPropertyTypes`）；
+  - `.default(provider)` 在解码缺键或值为 `undefined` 时填入默认值，回退值经底层 `Codec` 规范化与守卫校验（原生支持不可变原始值含 `bigint` 与 `unknown`，对象/数组/`Date` 等可变值必须传入工厂函数 `() => value`）。
+- `arrayOf(elementCodec)`、`tupleOf(...codecs)` 与 `recordOf(...)`：分别编解码同构数组（支持长度区间交集方法）、定长异构元组与动态键字典；容器参数仅接受值级 `StandardCodec`。
+- `.describe(description)`：在 `Codec`、`Field` 或 `Model` 上附加零运行时校验开销的静态文档说明，由 `@modvia/json-schema` 自动导出为 `"description"`。
 
 ## 领域格式、字符串标量介质与 JSON 文本编解码
 
-查询参数、环境变量或大整数协议常以字符串承载数值与布尔标量，直接调用原始标量的 `.fromString()` 即可切换外部传输介质；`modvia/formats` 子路径则按需提供标准领域格式与 JSON 文本桥接：
+查询参数、环境变量或大整数协议常以字符串承载数值与布尔标量，直接调用原始标量的 `.fromString()` 即可切换外部传输介质；`modvia/formats` 子路径则按需提供标准领域格式与严格 JSON 文本桥接：
 
 ```ts
 import { Alias, bigint, boolean, int, Model, number } from "modvia";
-import { email, ipv4, isoDate, jsonOf, url, uuid } from "modvia/formats";
+import {
+  email,
+  ipv4,
+  isoDate,
+  jsonOf,
+  jsonString,
+  url,
+  uuid,
+  type JsonValue,
+} from "modvia/formats";
 
 const WebhookConfig = Model.define({
   alias: Alias.snakeCase,
   fields: {
     webhookId: uuid(), // 双端自动归一为小写 UUID
     notifyEmail: email().trim().lowercase(),
-    callbackUrl: url().https(), // 或 .protocols("https", "http")
+    callbackUrl: url().https(), // 严格校验宿主与协议白名单（或 .protocols("https", "http")）
     port: int().min(1).max(65535).fromString(), // string ↔ number（与区间方法顺序可交换）
     sampleRate: number().fromString().gt(0).max(1), // string ↔ number
     enabled: boolean().fromString().tokens(["YES", "1"], ["NO", "0"]), // string ↔ boolean
     snowflakeId: bigint().positive().fromString(), // string ↔ bigint
     allowIp: ipv4().optional(),
     expireDate: isoDate(), // 精确校验闰年与月日合法性的 YYYY-MM-DD
+    rawMeta: jsonString().optional(), // string ↔ JsonValue（严格校验纯 JSON 树并归一 -0 → 0）
   },
 });
 
-// jsonOf(codec) 将任意 Codec 或 Model 包装为「JSON 字符串 ↔ 业务对象」双向 Codec（并保留下游自有方法）
+// jsonOf(codec) 将外部类型满足 JsonCompatible 的 Codec 或 Model 包装为「JSON 文本 ↔ 业务对象」双向 Codec
 const WebhookConfigJson = jsonOf(WebhookConfig);
 const config = WebhookConfigJson.parse(rawJsonText);
 const serializedText: string = WebhookConfigJson.encode(config);
+const extraJson: JsonValue | undefined = config.rawMeta;
 ```
 
 ## 值精化、归一化、品牌类型与双向管道
@@ -166,7 +176,7 @@ const serializedText: string = WebhookConfigJson.encode(config);
 ```ts
 import { Codec, int, isoDateTime, string, type Branded } from "modvia";
 
-// 1. 幂等归一化 + 声明式精化 + 编译期名义品牌（编码端仍保持纯净 string）
+// 1. 幂等归一化 + 声明式精化 + 显式名义品牌（编码端仍保持纯净 string）
 const Email = string()
   .trim()
   .normalize((s) => s.toLowerCase())
@@ -175,7 +185,7 @@ const Email = string()
 
 type EmailAddress = Branded<string, "Email">;
 
-// 2. 过程式多问题检查（支持通过 context.issue 附加多条错误、相对子路径与结构化 params）
+// 2. 过程式多问题检查（支持通过 context.issue 附加多条错误、相对子路径与冻结结构化 params）
 const Port = int().check((n, ctx) => {
   if (n < 1 || n > 65535) {
     ctx.issue({
@@ -186,17 +196,16 @@ const Port = int().check((n, ctx) => {
   }
 });
 
-// 3. 跨表示双向管道串联（解码正向执行，编码逆向执行，并自动保留下游自有链式方法）
+// 3. 双端中间类型严格对齐的双向管道串联（解码正向执行，编码逆向执行，保留下游自有值域方法）
 const PositiveCount = string().trim().pipe(int().fromString()).positive().max(1000);
 
-// 4. 不相交域异构 Codec 联合与方向反转
+// 4. 不相交域异构 Codec 联合
 const FlexibleTime = Codec.union(isoDateTime(), int());
-const UtcTextFromDate = Codec.invert(isoDateTime());
 ```
 
 ## 领域工厂与 Class 实例
 
-`withFactory` 在整棵对象树完成校验与转换后调用工厂函数，可返回带方法的对象或真实 `class` 实例：
+`withFactory` 在整棵对象树完成校验与转换后调用工厂函数，可返回带方法的对象或真实 `class` 实例（编译期与运行期拒绝函数、数组或非对象返回值）：
 
 ```ts
 class UserEntity {
@@ -230,11 +239,11 @@ const entityDTO: UserDTO = UserEntityModel.encode(entity);
 ```
 
 - `UserEntityModel` 与 `User` 共享相同的 `InferData` 与 `InferDTO`，原模型保持不变。
-- 编码时优先读取实例自有属性；缺少自有属性时沿原型链读取最近的同名 getter（止于 `Object.prototype` 之前），非声明字段（如 `displayName`、`canManage`）不会写出到 DTO。
+- 编码时优先读取实例自有属性；缺少自有属性时沿原型链读取最近的同名 getter（止于 `Object.prototype` 之前，getter 内部抛出的异常原样向上传播），非声明字段（如 `displayName`、`canManage`）不会写出到 DTO。
 
 ## 批量别名策略、模型派生与多态联合
 
-对接统一采用 `snake_case` 或 `kebab-case` 的外部协议时，可通过 `Alias` 自动映射全部字段外部键（支持 `Alias.snakeCase`、`Alias.kebabCase` 或 `Alias.define`，单字段显式 `.alias(...)` 优先）；通过 `pick`、`omit`、`partial`、`extend`、`strict` 可从已有模型派生新契约，通过 `Model.union` 组合多态模型：
+对接统一采用 `snake_case` 或 `kebab-case` 的外部协议时，可通过 `Alias` 自动映射字段外部键（单字段显式 `.alias(...)` 优先）；通过 `pick`、`omit`、`partial`、`extend`、`strict` 可从已有模型派生新契约，通过 `Model.union` 组合多态模型：
 
 ```ts
 import { Alias, arrayOf, literal, Model, string } from "modvia";
@@ -250,14 +259,14 @@ const Account = Model.define({
   },
 });
 
-// 2. 裁剪、局部更新可选化、扩展与严格未知键拦截（自动保留原字段外部别名）
+// 2. 裁剪、局部可选化与扩展（extend 新增字段自动继承原模型的 Alias.snakeCase 策略）
 const AccountSummary = Account.pick("userId", "displayName");
 const PatchAccountInput = Account.partial("displayName", "role").strict();
 const AdminAccount = Account.extend({
-  permissions: arrayOf(string()).alias("perm_list"),
+  rolePermissions: arrayOf(string()), // 自动映射为外部键 "role_permissions"
 });
 
-// 3. 跨字段对称校验（解码报错路径自动翻译为外部键名，编码保持内部键名）
+// 3. 跨字段对称校验（解码报错路径沿嵌套模型、容器与联合递归翻译为外部键名，编码保持内部键名）
 const PasswordPair = Model.define({
   alias: Alias.snakeCase,
   fields: { newPassword: string(), confirmPassword: string() },
@@ -280,10 +289,11 @@ const ContentBlock = Model.union("kind", [TextBlock, ImageBlock]);
 
 ## 自定义 Codec 与自有链式方法
 
-当业务值与外部表示类型不同时，使用 `Codec.define` 声明双向转换逻辑；通过传入初始状态 `state` 与增量状态补丁表 `methods`，自定义编解码器即可获得与内置标量一致的不可变链式自有方法、`ctx.state` 只读访问、跨 `pipe` 方法透传以及动态 Schema 反射：
+当业务值与外部表示类型不同时，使用 `Codec.define`（可从 `"modvia"` 或纯内核子路径 `"modvia/codec"` 导入）声明双向转换逻辑；通过传入初始状态 `state` 与状态补丁表 `methods`，自定义编解码器即可获得不可变链式自有方法、`ctx.state` 只读访问、跨 `pipe` 方法透传以及动态 Schema 反射：
 
 ```ts
-import { Codec, Model } from "modvia";
+import { Codec } from "modvia/codec";
+import { Model } from "modvia";
 
 interface YuanState {
   readonly minCents?: number;
@@ -295,7 +305,11 @@ const yuanToCents = Codec.define({
     if (typeof input !== "string" || !/^-?\d+(?:\.\d{1,2})?$/.test(input)) {
       return ctx.issue({ code: "money.format", message: "Expected decimal yuan string" });
     }
-    const cents = Math.round(Number(input) * 100);
+    const rawCents = Math.round(Number(input) * 100);
+    const cents = rawCents === 0 ? 0 : rawCents;
+    if (!Number.isSafeInteger(cents)) {
+      return ctx.issue({ code: "money.cents", message: "Amount exceeds safe integer cents" });
+    }
     if (ctx.state.minCents !== undefined && cents < ctx.state.minCents) {
       return ctx.issue({
         code: "money.min",
@@ -340,17 +354,16 @@ const Order = Model.define({
 });
 ```
 
-- 无需状态或自有方法时，可直接调用无状态形式 `Codec.define<T, Encoded>({ decode, encode, descriptor? })`；在 `decode` / `encode` 内可通过 `ctx.issue({ code, message, path?, params? })` 无抛错记录问题并返回 `Failed`（可单行 `return ctx.issue(...)` 退出，也可连续调用收集多错；深层辅助函数中需提前中断时使用 `ctx.fail(...)`），亦可通过按方向分型的 `ctx.run(child, input, at?)` 组合子 Codec（经 `ctx.failed(v)` 收窄后直接返回 `Failed`）。
-- 状态化形式要求初始 `state` 为普通对象，`methods` 中的方法若需基于旧状态计算新补丁，也可返回 `(prev) => Partial<State>` 函数；自定义 `methods` 禁止覆盖 `Codec` 保留协议名（编译期与定义期双重拦截）。
-- 执行方法（`decode` / `encode` / `parse` / `dump` 及 `safe*` 变体）支持解构单独传入回调；链式构建方法位于原型并依赖 `this`。
-- 若已有满足 `{ decode, encode }` 协议的外部对象（`CodecLike`），可直接作为模型字段或数组元素使用，或用 `Field.of(customCodec)` 包装后附加字段修饰；生态适配包可通过 `Codec.extendStandard(codec, ext)` 在保留原方法面的前提下扩展 `~standard`。
+- 无需状态或自有方法时，可直接调用无状态形式 `Codec.define<T, Encoded>({ decode, encode, descriptor? })`；在 `decode` / `encode` 内可通过 `ctx.issue({ code, message, path?, params? })` 无抛错记录问题并返回 `Failed`（深层辅助函数中需提前中断时使用 `ctx.fail(...)`），亦可通过按方向分型的 `ctx.run(child, input, at?)` 组合子 `Codec`（经 `ctx.failed(v)` 收窄后直接返回 `Failed`）。
+- 状态化形式要求初始 `state` 为普通对象，也可可选提供 `validate(nextState)` 在每次派生时执行不变式校验；`methods` 中的方法可返回增量补丁对象或 `(prev) => Partial<State>` 函数，且禁止覆盖 `Codec` 与 `Object.prototype` 保留成员名。
+- 生态适配包可通过 `Codec.extendStandard(codec, ext)` 在保留原方法面的前提下扩展 `~standard`。
 
 ## 日期时间
 
 `isoDateTime()` 将带时区偏移的 ISO 日期时间字符串与毫秒精度 `Date` 互转：
 
 ```ts
-import { isoDateTime } from "modvia/codec";
+import { isoDateTime } from "modvia";
 
 const timestamp = isoDateTime();
 const instant = timestamp.decode("2026-11-19T00:15:00.123456+08:00");
@@ -370,7 +383,7 @@ import { arrayOf, Codec, Model, string } from "modvia";
 
 interface NodeData {
   readonly id: string;
-  readonly children: readonly NodeData[];
+  readonly children: NodeData[];
 }
 interface NodeDTO {
   id: string;

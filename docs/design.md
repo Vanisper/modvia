@@ -1,33 +1,43 @@
 # Modvia 语义与设计规范
 
-Modvia 工作在 TypeScript 应用的数据边界：接入层将不可信的外部输入解码为业务值，写出层按同一份声明将业务值编码回 DTO。本文定义核心抽象的语义契约与执行不变量。
+Modvia 工作在 TypeScript 应用的数据边界：接入层将不可信的外部输入解码为规范业务值，写出层按同一份声明将业务值验证并编码回规范外部表示。本文定义核心抽象的代数契约与执行不变量。
 
-## 双向收敛与操作三分原则
+## 三段式受限收敛律与操作三分原则
 
-所有编解码操作严格划分为三类互不越界的原语，共同维持「合法业务值往返收敛（`decode(encode(t)) ≡ t`）」的核心不变量：
+### 操作三分原则
+
+所有编解码操作严格划分为三类互不越界的原语：
 
 - **跨表示变形（Morph，`E ↔ T`）**：改变值的外部与内部表示（如 `string ↔ Date`、`string ↔ number`、`DTO ↔ 领域实体`），必须显式声明正向 `decode` 与反向 `encode`（如 `Codec.define`、`Codec.pipe`），禁止引入破坏编码可逆性的单向转换或隐式宽泛强转。
-- **同类型规范化（Normalize，`T → T`）**：不改变类型，仅将合法值投影至幂等规范形态（如 `.normalize(s => s.toLowerCase())`、空白裁剪、UTC 归一化）；解码与编码两端共同保证输出处于同一规范形态。
-- **域内精化与品牌（Refine / Check / Brand，`T ⊇ SubT`）**：不改写值，仅收窄合法值子集（`.refine` 支持附加可选静态结构化 `params`，`.check` 支持过程式多问题收集）或附加零运行时开销的编译期名义标签（`.brand`）；精化约束在入口解码与出口编码两端对称执行，防止非法状态流入领域层或流出至外部协议。
-- **双端类型诚实性准则**：`Codec<T, Encoded>` 的外部泛型 `Encoded` 必须精确对应合法外部表示的最小静态类型；仅当外部槽位本身允许任意动态形态（如 `unknown()` 及其品牌/精化派生）时 `Encoded` 才为 `unknown`，禁止将具有确定外部形态的规则宽泛声明为 `unknown` 而导致反向输出发生静态类型失忆。
+- **同类型规范化（Normalize，`T → T`）**：不改变类型，仅将合法值投影至幂等规范形态（如 `.normalize(s => s.toLowerCase())`、空白裁剪、小写 UUID、UTC 时间字符串）；解码与编码两端共同保证输出落在同一规范子集内。
+- **域内精化与品牌（Refine / Check / Brand，`T ⊇ SubT`）**：不改写值，仅对已完成规范化的业务值收窄合法子集（`.refine` 支持类型守卫收窄与结构化 `params`，`.check` 支持过程式多问题收集）或附加零运行时开销的编译期名义标签（`.brand<Name>()`）；守卫在解码与编码两端对称执行，防止非法状态流入领域层或流出至外部协议。
+- **双端类型诚实性准则**：`Codec<T, Encoded>` 的外部泛型 `Encoded` 必须精确对应合法外部表示的最小静态类型；仅当外部槽位本身允许任意动态形态（如 `unknown()` 及其品牌/精化派生）时 `Encoded` 才为 `unknown`。
 
-## 核心抽象、主体命名空间与作用域
+### 三段式受限收敛律
 
-系统由五个渐进接口与对应的主体命名空间构成：
+由于同类型规范化（如 `trim`、`lowercase`）与多对一外部表示（如带任意时区偏移的 ISO 时间、大小写不敏感布尔文本）天然将宽泛合法输入投影到唯一规范代表元，Modvia 精确遵循以下三段式代数定律：
 
-| 接口 / 主体                     | 所属作用域   | 职责与静态操作                                                                                                                                            |
-| ------------------------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CodecLike<T, E>`               | 值级协议     | 最小双向协变协议，正反两端均接收 `unknown` 做运行时防御并分别产出 `T` 与 `E`，供自定义对象直接接入。                                                      |
-| `StandardCodec<T, E>`           | 协变标准协议 | 含协变执行方法（`parse` / `dump` / `safe*`）与 `StandardSchemaV1` 的标准协议，供描述符与生态适配包协变接收任意具体 Codec 或 Model。                       |
-| `Codec<T, E>`                   | 值级主体     | 标准双向编解码器与元操作命名空间（`Codec.define`、`Codec.inspect`、`Codec.extendStandard`、`Codec.pipe`、`Codec.invert`、`Codec.lazy`、`Codec.union`）。  |
-| `Field<T, E, Source, Presence>` | 对象属性级   | 对象属性槽位描述符（实现纯数据协变协议 `FieldLike`，承载槽位级 `source`、`presence`、`description`、`fallback` 与 `codec`）；静态提供 `Field.of` / `is`。 |
-| `Model<Data, DTO, Out>`         | 领域模型级   | 组合字段表形成对象契约（本身亦是 `Codec<Out, DTO>`）；静态提供 `Model.define` 与 `Model.union`，键映射策略归属 `Alias` 命名空间。                         |
+1. **闭合律（Closure Law）**：对任意业务候选输入 `t`，只要 `encode(t)` 成功产出外部表示 `e`，则 `decode(e)` 必然成功，绝不写出自身无法重新解码的外部载荷。
+2. **规范不动点律（Canonical Fixed-Point Law）**：在规范业务值子集 $T_{\text{canon}} = \text{Image}(\text{decode})$（含模型 `.default()` 经内核规范化后的产出）上，当 `.or` 或 `Codec.union` 各候选分支的外部编码值域互不相交时，严格满足 `decode(encode(t)) ≡_T t`（等价于对任意合法外部输入 `e` 恒有 `decode(encode(decode(e))) ≡_T decode(e)`）。
+3. **一步编码规范化律（Single-Step Encode Canonicalization Law）**：对尚未归一但满足契约的手工构造业务值 `t`（如含首尾空白的字符串或大写邮箱），`encode(t)` 先执行同类型规范化，再对规范化结果运行 `refine` / `check` 守卫并写出规范外部表示，一步到位满足 `encode(decode(encode(t))) ≡_E encode(t)`。
+4. **全局零值等价归一**：JavaScript 中 `-0 === 0` 但 `Object.is(-0, 0)` 为 `false` 且 `JSON.stringify(-0)` 输出 `"0"`；全库在 `number()`、`int()`、数值区间参数、`.fromString()`、`literal()`、`.or()`、`jsonString()` 与 `@modvia/zod` 双端统一将 `-0` 规范化为 `+0`，彻底消除数值零值往返分叉。
 
-内置 0 阶标量（`string`、`number`、`int`、`bigint`、`boolean`、`literal`、`unknown`、`isoDateTime`）与 1 阶值容器（`arrayOf`、`tupleOf`、`recordOf`）作为高频数据形态构造器直接导入，与 `Codec.*` 组合算子及 `Model.define` 统一返回标准 `Codec`：
+## 核心抽象、型变契约与作用域
 
-- 有序数值与布尔原始标量（`number`、`int`、`bigint`、`boolean`）默认以原生类型作为外部编码介质，并统一提供 `.fromString()` 切换为严格收敛的字符串外部表示（可与数值区间方法按任意顺序交换调用；`boolean().fromString()` 进一步解锁 `.tokens(truthy, falsy)` 与 `.caseSensitive()`）。
-- 任意 `Codec`（包括嵌套 `Model`）都可直接调用 `.alias(name)`、`.optional()` 或 `.default(...)` 跃迁为 `Field`，无需额外包装函数。
-- 值级容器与组合子（`arrayOf`、`tupleOf`、`recordOf`、`Codec.pipe`、`Codec.invert`、`Codec.lazy`、`Codec.union`）仅接受值级 `Codec` 或裸 `CodecLike`，在编译期与定义期同时拒绝带键绑定元数据的 `Field`。
+系统由四个渐进协议/主体与对应的类型-值原地合并命名空间构成：
+
+| 接口 / 主体                     | 型变性质     | 所属作用域   | 职责与静态操作                                                                                                                                                                  |
+| ------------------------------- | ------------ | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `StandardCodec<out T, out E>`   | 双端严格协变 | 协变标准协议 | 仅含面向未知输入的协变门面（`parse` / `dump` / `safe*`）与 `StandardSchemaV1`，供容器参数、`CodecDescriptor` 与生态适配包协变接收任意实例。                                     |
+| `Codec<T, E>`                   | 双端严格不变 | 值级主体     | 标准双向编解码器（以函数属性 `decode: (input: E) => T` 与 `encode: (value: T) => E` 锁死双端不变性）；静态提供 `define`、`inspect`、`extendStandard`、`pipe`、`lazy`、`union`。 |
+| `Field<T, E, Source, Presence>` | 双端严格不变 | 对象属性级   | 对象属性槽位描述符（继承协变只读协议 `StandardField`，承载槽位级 `source`、`presence`、`description`、`fallback` 与 `codec`）；静态提供 `Field.is`。                            |
+| `Model<Data, DTO, Out>`         | 双端严格不变 | 领域模型级   | 组合字段表形成对象级双向契约（继承 `Codec<Out, DTO>`）；静态提供 `Model.define` 与 `Model.union`，批量键映射策略归属 `Alias` 命名空间。                                         |
+
+作用域正交规则如下：
+
+- 有序数值与布尔原始标量（`number`、`int`、`bigint`、`boolean`）默认以原生类型作为外部编码介质，并统一提供根实例专属的 `.fromString()` 切换为严格收敛的字符串外部表示（可与区间方法、`describe` 按任意顺序交换调用；`boolean().fromString()` 进一步提供 `.tokens(truthy, falsy)` 与 `.caseSensitive()`）。
+- 任意值级 `Codec`（包括嵌套 `Model`）都可直接调用 `.alias(name)`、`.optional()` 或 `.default(...)` 跃迁为 `Field`。
+- 值级容器与组合算子（`arrayOf`、`tupleOf`、`recordOf`、`Codec.pipe`、`Codec.lazy`、`Codec.union`）仅接受标准值级 `StandardCodec`，在编译期与定义期同时拒绝 `Field` 与未注册的伪造对象。
 - 若需复用已有 `Field` 的底层值规则作为容器元素，可通过 `field.codec` 显式取回纯值级 `Codec`。
 
 ## 执行模型与 2×2 边界协议
@@ -42,122 +52,76 @@ Modvia 工作在 TypeScript 应用的数据边界：接入层将不可信的外�
 - **`decode` / `encode`**：在编译期校验上下游已知类型契约并提供属性补全，运行时仍执行完整的零信任校验。
 - **`parse` / `dump`**：面向编译期未知或动态来源（如原始网络载荷、未定型表单草稿、通用缓存/消息中间件），运行时验明正身并转换。
 - **抛错与安全结果对偶**：`safeDecode`、`safeEncode`、`safeParse` 与 `safeDump` 直接返回冻结的判别联合 `SafeResult<T>`，全程不构造 `Error` 实例；普通方法仅在顶层出口一次性构造并抛出 `ValidationError`（可通过 `ValidationError.is(err)` 跨上下文识别）。
-- **执行方法可解构，构建方法基于原型与 `this`**：2×2 执行方法（`decode` / `encode` / `parse` / `dump` 及其 `safe*` 变体）在构造期绑定，允许直接解构或作为回调传入（如 `items.map(User.parse)`）；链式构建方法（`.refine` / `.min` / `.alias` / `.pick` 等）挂在浅层内部类原型上并依赖 `this`，对外仅暴露 `interface` 契约，不提供 `instanceof` 保证。
-- 自定义底层规则（`Codec.define` / `CodecLike`）在正反两端均须校验 `unknown` 输入，可通过 `context.issue({ code, message, path?, params? })` 无抛错记录问题并返回不透明 `Failed` 标记（既可单行 `return context.issue(...)` 零异常退出，也可连续调用收集多条错误），通过 `context.fail(code, message, params?)` 从深层辅助函数或 `.check` 立即中断当前规则，或通过按方向分型的 `context.run(child, input, at?)` 在同一收集器与路径下组合子 Codec（失败返回 `Failed` 并须经 `context.failed(v)` 收窄；handler 执行期间只要记录过问题，其返回值即丢弃并判为失败；返回 `Failed` 却未记录任何问题时抛 `TypeError`）；其他普通运行时异常原样向外传播。
-- **回调期 context 生命周期**：每次顶层调用独占一个问题收集器（不做跨调用池化复用）；传入 `Codec.define` handler 与 `.check` 回调的 `context` 为轻量原型类实例（原型冻结且每次回调独立实例化），通过私有关闭标志守卫生命周期，回调返回后再调用 `fail` / `issue` / `run` 立即抛错，杜绝逃逸 context 向其他调用写入问题。
-- **内部协议私有化**：成对执行内核（`{ decode, encode }`）、失败哨兵与内部注册表均完全模块私有，跨副本或跨版本互操作只经由公开协议（`CodecLike`、`FieldLike`、`StandardSchemaV1` 与 `ValidationError.is`）。
-- **执行内核与只读结构描述符分离**：运行时校验始终直接执行成对函数闭包，不经过 AST 解释器；内置标量、容器、组合子、模型与 `modvia/formats` 构造时同步挂载冻结的 `CodecDescriptor`（可通过 `Codec.inspect(codec)` 读取，支持 `.describe(text)` 附加静态文档说明；`.refine` / `.check` / `.normalize` 诚实包裹为扁平合并的 `kind: "refined"` 节点保留内层结构与精化步骤；静态字面量与模型路径映射均直接从描述符推导），供独立包 `@modvia/json-schema` 按 DTO 或 Data 视角导出 JSON Schema 与 OpenAPI 规范。
-- 所有值级 `Codec` 与 `Model` 均原生实现 `StandardSchemaV1`（`"~standard"`），并可通过 `Codec.extendStandard(codec, extension)` 派生同构实例挂载 Standard Schema 族扩展（如 `@modvia/json-schema` 的 `StandardJSONSchemaV1`，扩展只属于返回实例，在其上继续派生的新定义不继承）；外部校验生态向 Modvia 的双向接入统一由专用适配包（如 `@modvia/zod`）承接。
+- **执行方法可解构，构建方法约束接收者 `this`**：2×2 执行方法在构造期绑定 `this: void`，允许直接解构或作为回调传入（如 `items.map(User.parse)`）；链式构建方法挂在浅层内部类原型上并在编译期与运行期双重校验有效接收者 `this`。
+- **自定义规则契约（`Codec.define`）**：在正反两端均接收 `unknown` 输入，可通过 `context.issue({ code, message, path?, params? })` 无抛错记录问题并返回不透明 `Failed` 标记（传入的 `params` 仅允许无环原始值、数组与纯对象，递归深冻结并拒绝循环引用及 `Date` / `Map` / `Set` 等可变对象），通过 `context.fail(code, message, params?)` 从深层辅助函数或 `.check` 立即中断当前规则，或通过按方向分型的 `context.run(child, input, at?)` 在同一收集器与路径下组合子 `Codec`；每次回调使用独立轻量 `context` 实例并在返回后立即关闭生命周期。
+- **执行内核与只读结构描述符分离**：运行时校验始终直接执行成对函数闭包；内置原语、容器、组合子、模型与 `modvia/formats` 同步挂载冻结的 `CodecDescriptor`（通过 `Codec.inspect(codec)` 读取），供 `@modvia/json-schema` 导出标准 Schema。
+- **Standard Schema 互操作**：所有值级 `Codec` 与 `Model` 原生实现 `StandardSchemaV1`（`"~standard"`），并可通过 `Codec.extendStandard(codec, extension)` 派生挂载扩展协议的同构实例（后续继续调用链式派生方法时返回未挂载扩展的新鲜纯净实例，杜绝陈旧元数据漂移）。
 
-## 组合代数、信息维度与三阶单向跃迁
+## 组合代数、区间半格与三阶单向跃迁
 
-### 三类信息维度与顺序性质
+### 三类信息维度与单调合并律
 
-编解码链式操作按代数性质严格区分为三类，消除「何时顺序无关、何时顺序决定语义」的歧义：
+编解码链式操作按代数性质严格区分为三类：
 
-- **同阶配置状态（State，顺序无关）**：同一作用域实例内部的正交配置槽位（如 `string` 的 `trim / minLength / maxLength / pattern`、有序数值的上下界与 `.fromString()`、`Field` 的 `source / presence`、`Model` 的 `strict / withFactory` 及自定义 `Codec.define` 的 `state`）。同阶内不同槽位调用顺序完全可交换，同一槽位重复声明按后写覆盖，内核始终按满足收敛律的固定顺序（先规范化再精化）执行。
-- **静态描述元数据（Meta `description`，同阶可交换、跨层守界）**：零运行时开销的文档说明槽位，在 `Codec`、`Field` 与 `Model` 各自所属层级独立存储且与同阶全部配置方法换序等价。跨结构组合（如 `arrayOf(item)`、`Codec.union`、在值级将基础类型包裹进 `.or(...)`）时，内层 `description` 描述分支或元素，外层 `description` 描述复合结构；而在进入 `Field` 槽位阶后，`field.describe(text)` 始终写入属性槽位自身的 `field.description`（与 `alias / optional / default / or` 完全顺序无关，且不克隆底层 `field.codec`）。
-- **因果变换管道（Pipeline，顺序即语义）**：通用闭包与结构包裹算子（`.normalize`、`.refine`、`.check`、`.or` / `.nullable`、`.pipe`）构成由内向外的洋葱管道，调用先后直接表达逻辑因果关系（唯一例外为相邻 `.or(a).or(b)` 按字面量集合并集自动扁平合并并保留外层 `description`）。
+- **同阶配置半格与覆盖状态（State，完全可交换）**：
+  - **区间边界单调求交（Meet-Semilattice）**：有序数值边界（`min` / `max` / `gt` / `lt` / `positive` / `nonNegative` / `negative` / `nonPositive`，包括同端点开闭混用如 `.min(0).gt(0)` 收敛为严格开下界 `> 0`）与离散长度边界（`string` 与 `arrayOf` 的 `minLength` / `maxLength` / `length` / `nonEmpty`）多次调用时按数学区间交集单调收紧，100% 满足交换律且绝不静默放宽已声明约束；交集为空时定义期立即抛出 `RangeError`。
+  - **显式集合替换（Last-Write-Wins）**：布尔文本候选词表（`.tokens()`）、URL 允许协议白名单（`.protocols()` / `.https()`）、正则模式（`.pattern()`）、字段外部名（`.alias()`）与模型工厂（`.withFactory()`）按后写替换更新。
+- **静态描述元数据（Meta `description`，同阶可交换、跨层守界）**：在 `Codec`、`Field` 与 `Model` 各自层级独立存储且与同阶全部配置方法换序等价；将带自有方法的 `TraitCodec` 作为下游接入 `pipe` 时，下游自身的 `description` 保留在 `pipe.second` 节点而不覆盖外层或上游说明；进入 `Field` 阶后，`field.describe(text)` 仅写入属性槽位说明而不克隆底层 `field.codec`。
+- **因果变换管道（Pipeline，顺序即语义）**：通用闭包与结构包裹算子（`.normalize`、`.refine`、`.check`、`.or` / `.nullable`、`.pipe`）构成由内向外的洋葱管道，调用先后直接表达因果顺序（相邻 `.or(a).or(b)` 按有限字面量并集自动扁平合并并保留外层 `description`）。
 
 ### 三阶单向跃迁
 
-每次调用修饰方法均返回冻结的新定义，链式调用按职责边界遵循由内向外的**三阶单向跃迁**，不提供黑盒交集算子（`.and()`）或逆向剥壳算子（`.unwrap()`）：
+每次调用修饰方法均返回冻结的新定义，链式调用遵循由内向外的**三阶单向跃迁**：
 
-1. **第一阶：特征派生阶（`WithCodecTrait`）**：承载内置有参原语与状态化 `Codec.define` 的结构化配置，内部细分为两类操作：
-   - **值域特征方法**：仅约束或规范化业务值而不改变外部类型 `Encoded`（如 `.min()`、`.trim()`、`.nonEmpty()`、`.tokens()`、`.protocols()`）；通过 `.pipe()`、`Codec.pipe()` 或 `jsonOf()` 串联上游时，直接将上游写入下游族实例的上游槽位（无需方法转发），自动保留下游全部值域方法并将外部类型重绑为上游 `Encoded`。
-   - **根实例派生方法**：原始标量的 `.fromString()` 仅存在于无上游的根实例原型上（数值族将十进制文本 Codec 接入上游槽，布尔族切换至布尔文本族），在未绑定上游管道前与区间方法、`describe` 均换序等价；切换完成或接入上游管道后在静态类型与运行期原型上同步收敛消失。
-   - **状态化定义契约**：`Codec.define({ state, validate?, decode, encode, descriptor?, methods })` 要求 `state` 为普通对象，正反两端统一通过 `ctx.state` 读取冻结状态，`methods` 返回 `Partial<S>` 增量补丁或 `(prev) => Partial<S>` 演进函数；规范化（如 `trim`）在内核中始终先于范围守卫执行，空区间与保留字冲突在定义期立即拦截。
-2. **第二阶：通用值级阶（`Codec`）**：一旦调用黑盒闭包或值域扩张算子（`.refine`、`.check`、`.normalize`、`.brand`、`.or`、`.nullable`），静态类型单向收敛为标准 `Codec<T, Encoded>`，防止后续重建底层状态覆盖已挂载谓词或抹除品牌类型；纯静态文档 `.describe(text)` 在各阶均保持原阶类型不变。
-3. **第三阶：对象槽位阶（`Field`）**：调用 `.alias`、`.optional` 或 `.default` 后跃迁为属性描述符，绑定父对象的外部键映射与缺键策略，编译期与运行期禁止逆向混入值级容器。
+1. **第一阶：特征派生阶（`WithCodecTrait`）**：承载内置有参原语与状态化 `Codec.define({ state, validate?, decode, encode, descriptor?, methods })` 的配置方法；通过 `.pipe()`、`Codec.pipe()` 或 `jsonOf()` 接入上游时自动保留下游全部值域方法并将外部类型重绑为上游 `Encoded`，而根实例专属的 `.fromString()` 在接入上游后同步收敛消失。
+2. **第二阶：通用值级阶（`Codec`）**：调用 `.refine`、`.check`、`.normalize`、`.brand<Name>()`（强制显式非空字面量品牌名，保留 `null | undefined` 分支且对 `unknown` 安全收窄）、`.or` 或 `.nullable` 后，静态类型单向收敛为标准 `Codec<T, Encoded>`。
+3. **第三阶：对象槽位阶（`Field`）**：调用 `.alias`、`.optional` 或 `.default` 后跃迁为对象属性槽位描述符；同一槽位上的 `.describe`、`.alias`、`.optional` / `.required` / `.default` 与 `.or` / `.nullable` 完全换序等价。
 
-通用组合算子遵循以下执行不变量：
+通用组合算子遵循以下不变量：
 
-- **管道包裹与路径复合（`.check` / `.pipe`）**：`.check(rule)` 在基础 `Codec` 通过后对业务值执行对称约束，双端均由内向外执行；`Codec.pipe(first, second)` 解码按 `first → second` 正向传递，编码按 `second → first` 逆向传递，并按函子复合规则透传字段路径映射器（例如对 `jsonOf(Model)` 追加 `.check` 时，解码错误路径仍自动映射为外部 DTO 键名）。`pipe` 面向跨表示阶段串联；同类型约束归并应优先使用原语链式方法或 `.normalize() / .refine()`，以确保静态 Schema 反射完整保留双端约束。
-- **字面量哨兵优先（`.or` / `.nullable`）**：接受一个或多个原始字面量（`string | number | boolean | null | undefined`），编解码两端均先按 `Object.is` 短路匹配字面量，未命中时再交由当前内部 `Codec` 处理。连续相邻调用 `.or(a).or(b)` 与单次调用 `.or(a, b)` 等价，内部自动扁平化合并并保留已声明的外层 `description`；与 `.check` 交错时严格遵循外层包裹内层的洋葱顺序。
-- **不相交域多分支联合（`Codec.union`）**：按参数顺序依次尝试分支，首个无错误返回的分支胜出并回滚前序分支的试探记录，全部失败时报 `union.no_match`。仅适用于外部编码域与内部业务域均互不相交的异构类型联合（如 `Date | number`）；对象多态场景须使用按判别键 $O(1)$ 分发的 `Model.union` 以守住往返收敛律与精确错误路径。
-- **方向反转与惰性引用（`Codec.invert` / `Codec.lazy`）**：`Codec.invert` 对调 `decode` 与 `encode` 方向；`Codec.lazy` 将目标 `Codec` 的求值推迟到首次运行并缓存解析结果，支持自引用递归结构。
-- **动态字典容器（`recordOf`）**：接受纯对象输入，逐个自有可枚举键执行键与值的双向转换；若键转换后产生同名碰撞则报 `record.duplicate_key`。
-- **外部键别名重绑覆盖（`.alias`）**：多次调用 `.alias("a").alias("b")` 以最后一次声明的外部键名为准，不叠加底层转换层。
-- **键存在性与缺键默认值（`.optional` / `.required` / `.default`）**：重复调用 `.optional()` 或 `.required()` 保持幂等；`.default(provider)` 仅在父对象解码缺少外部键时填入业务默认值（`InferDTO` 中该键可选，`InferData` 中该键必填，编码时正常写出该值；非原始可变值必须通过工厂函数 `() => value` 提供以防实例间共享同一引用）。
-- **槽位级修饰顺序无关性**：进入 `Field` 阶后，同一属性槽位上的 `.describe(text)`、`.alias(name)`、`.optional()` / `.required()` / `.default(...)` 与 `.or(...)` / `.nullable()` 修改的是各自正交的槽位属性，互换调用顺序均产出一致的静态类型、运行时行为与外层属性 `description`。
+- **双端对齐管道（`.pipe` / `Codec.pipe`）**：静态类型严格锁死上游业务类型 `T` 与下游外部类型 `NextEncoded` 双端相等，防止协变拓宽在反向 `encode` 时击穿上游不变量；解码按 `first → second` 执行，编码按 `second → first` 逆序执行。
+- **有限标量字面量与不交叠前置条件（`literal` / `.or` / `.nullable`）**：仅接受有限标量字面量（`string | number (有限数, -0→0) | boolean | null`），定义期拒绝 `undefined`、`NaN` 与 `±Infinity`。`.or(...)` 在双端均优先按 `Object.is` 短路匹配字面量哨兵；当基础 `Codec` 含规范化步骤时，声明的哨兵字面量不应落在基础 `Codec` 的非规范输入原像内（如避免对 `string().trim()` 追加含空白哨兵 `"  "`），以满足规范不动点律的不交叠前置条件。
+- **不相交域多分支联合（`Codec.union`）**：按参数顺序依次尝试分支，首个无错分支胜出并回滚前序试探记录，全部失败时报 `union.no_match`；对象多态场景应使用按判别键 $O(1)$ 分发的 `Model.union`。
 
 ### 缺键与特殊值的正交矩阵
 
-父模型负责判断属性键是否存在，字段内部的 `Codec` 负责校验已存在键的值。两者互不混同。
+在对象模型边界上，属性未传入与属性值显式为 `undefined`（如 ES2022 `class` 未赋值可选字段、React 表单未填项 `{ bio: undefined }` 及 `exactOptionalPropertyTypes` 下的显式 `undefined`）统一视为「属性缺席」；而 `null` 作为显式 JSON 字面量独立受 `.nullable()` 控制。
 
 以 `SKU = string().trim().nonEmpty()` 为例：
 
-| 字段声明                       | `{}`         | `{ sku: null }` | `{ sku: undefined }` |
-| ------------------------------ | ------------ | --------------- | -------------------- |
-| `SKU.nullable()`               | 报缺键错误   | 保留 `null`     | 报类型错误           |
-| `SKU.or(undefined)`            | 报缺键错误   | 报类型错误      | 保留键与 `undefined` |
-| `SKU.optional()`               | 省略该键     | 报类型错误      | 报类型错误           |
-| `SKU.optional().or(undefined)` | 省略该键     | 报类型错误      | 保留键与 `undefined` |
-| `SKU.default("N/A")`           | 填入 `"N/A"` | 报类型错误      | 报类型错误           |
+| 字段声明                    | `{}`（缺键） | `{ sku: undefined }` | `{ sku: null }` |
+| --------------------------- | ------------ | -------------------- | --------------- |
+| `SKU`                       | 报缺键错误   | 报类型错误           | 报类型错误      |
+| `SKU.nullable()`            | 报缺键错误   | 报类型错误           | 保留 `null`     |
+| `SKU.optional()`            | 省略该键     | 省略该键（双端一致） | 报类型错误      |
+| `SKU.optional().nullable()` | 省略该键     | 省略该键（双端一致） | 保留 `null`     |
+| `SKU.default("  n/a  ")`    | 填入 `"n/a"` | 填入 `"n/a"`         | 报类型错误      |
+
+- `.default(provider)` 支持不可变原始值（含 `bigint` 与 `unknown`）或工厂函数 `() => T`（对象、数组、`Date` 等可变值在编译期与定义期强制要求传入工厂函数）；回退值在解码期统一流经字段底层 `Codec` 执行规范化与守卫校验，确保默认产出天然属于规范值集 $T_{\text{canon}}$。
 
 ## 对象模型读写契约
 
 ### 定义期约束与批量别名策略
 
 - 模型仅收集字段表中自有、可枚举的字符串键（数字属性名按语言规范转为字符串，符号键忽略）。
-- 可通过 `Model.define({ alias, fields })`（如 `Alias.snakeCase`、`Alias.kebabCase` 或 `Alias.define`）对未显式绑定 `.alias(...)` 的字段统一推导外部键别名，编译期模板字面量类型与运行期键映射严格一致；单字段显式声明的 `.alias(...)` 优先级高于模型级 `alias`。
-- 同一模型内所有字段解析后的外部键名必须唯一，重复时 `Model.define` 立即抛出 `RangeError`。
-- `"__proto__"` 可安全用作内部业务键或外部 DTO 键（对象字面量中使用计算属性名 `["__proto__"]`）。
+- 可通过 `Model.define({ alias, fields })`（`Alias.snakeCase`、`Alias.kebabCase` 或 `Alias.define`，内置驼峰切分采用累加器尾递归模板类型，支持任意长字段名）自动推导未显式声明 `.alias(...)` 字段的外部键名；单字段显式 `.alias(...)` 始终优先。
+- 同一模型内所有字段解析后的外部键名必须唯一，重复时定义期立即抛出 `RangeError`。
+- `"__proto__"` 可安全用作内部业务键或外部 DTO 键。
 
-### 解码外部输入
+### 解码外部输入与编码业务对象
 
-1. 输入须为原型等于所属上下文 `Object.prototype` 或 `null` 的普通对象；数组、`null`、`Date`、`Map` 及自定义 `class` 实例均报 `type.object`。
-2. 默认仅按声明读取输入的自有属性（`Object.hasOwn`），未声明的外部属性在此处剥离；若模型经过 `.strict()` 派生，则遇到未声明的自有可枚举属性时在对应外部键路径报告 `object.unknown_key`。
-3. 各声明字段通过校验后写入新对象的可枚举自有数据属性（常规键直接赋值，`"__proto__"` 或原型链同名键通过 `Object.defineProperty` 安全定义），全部字段与严格边界校验通过后再交由工厂构造最终输出。
-4. 解码错误路径按外部键名与数组下标组织。
+1. **解码（DTO → Data / Entity）**：输入须为普通对象（原型为 `Object.prototype` 或 `null`）；默认忽略未声明外部属性，经 `.strict()` 派生后对未声明自有属性报 `object.unknown_key`；未挂载 `withFactory` 时返回新建普通对象（`InferData` 在静态类型上标记属性为 `readonly`，运行时不执行隐式 `Object.freeze`），挂载 `withFactory` 时调用工厂并校验返回值为非数组对象（拒绝函数、数组或原始值）。
+2. **编码（Data / Entity → DTO）**：输入须为非空、非数组对象；优先读取同名自有属性，缺失时沿原型链向上查找最近的同名属性描述符（止于 `Object.prototype` 之前）：若为可读 `get` 访问器则调用并采用返回值（getter 抛出的运行时异常原样透传，绝不吞没伪装为缺键校验错误），若为普通方法、数据属性或仅 `set` 访问器则遮蔽上层并按缺席处理；可选字段值为 `undefined` 时省略外部键，写出全新普通 DTO 对象。
 
-### 编码业务对象
+### 结构派生、递归路径翻译与多态联合
 
-基础模型与工厂派生模型共用同一套字段读取协议：
+- **字段表结构派生（`pick` / `omit` / `partial` / `extend`）**：自动继承原模型的 `strict` 边界策略与模型级 `alias` 命名策略（`extend` 中新增或覆写且未显式调用 `.alias()` 的字段自动套用原模型的 `alias` 策略），同时重置 `withFactory` 与外层 `description`。
+- **递归多段路径自动翻译（`Model.check`）**：对模型调用 `.check(...)` 并通过 `context.issue({ path: [...] })` 报告深层业务路径时，解码阶段沿嵌套 `Model`、`arrayOf`、`tupleOf`、`recordOf` 与 `Model.union` 的结构描述符递归将每层业务字段名翻译为对应的外部 DTO 键名（遇到自定义跨表示 `pipe` 边界时停止透传），编码阶段保持内部业务键名。
+- **按标签分发的多态联合（`Model.union`）**：要求各分支均声明同一必填静态字面量判别键且映射至同一外部键名；解码按外部判别键 $O(1)$ 查表分发，编码读取自有属性或原型链 getter 后分发至对应分支。
 
-1. 输入须为非空、非数组的对象，否则报 `type.object`。
-2. 对每个声明字段，优先读取对象自身的同名自有属性。
-3. 缺少自有属性时，沿原型链向上查找最近的同名属性描述符，并在内建 `Object.prototype` 之前停止：
-   - 若最近描述符具有可读 `get` 访问器，以当前对象为 `this` 调用一次并采用其返回值；
-   - 若最近描述符是数据属性、方法或仅有 `set` 访问器，它会遮蔽更上层的 getter，按字段缺失处理。
-4. 读取到的值（含 getter 返回的 `undefined`）交由字段 `Codec` 校验与编码，并以自有数据属性写入新 DTO 的外部键名。
-5. 编码错误路径按模型业务键名与数组下标组织。
+## 标量介质切换、URL 与 JSON 契约
 
-### 结构内省、派生与多态联合
-
-- **只读字段表内省（`model.fields`）**：模型暴露冻结的自有可枚举字符串键字段表，保留各字段的原始 `Codec` 或 `Field` 描述符（含模型级 `alias` 策略在定义期快照绑定后的外部键别名）。
-- **字段表结构派生（`pick` / `omit` / `partial` / `extend`）**：基于已绑定别名的字段表派生新数据模型，自动继承原模型的 `strict` 边界策略（与 `.strict()` 换序等价），同时重置 `withFactory` 与外层 `description`；`partial(...keys?)` 将指定或全部字段转为单层可选键并清除创建期缺键默认值；`extend` 新增或覆写的字段按其自身 `.alias()` 声明解析外部键，并在定义期重新校验外部键唯一性。
-- **单层严格边界与文档派生（`strict` / `describe`）**：`.strict()` 仅约束当前模型自身的单层未知键边界（不递归侵入嵌套子模型字段，保护子契约独立封装），与 `.describe(text)` 均完整保留原字段契约与 `withFactory` 实例构造工厂。
-- **跨字段校验路径自动翻译（`Model.check`）**：对模型调用 `.check(...)` 并通过 `context.issue({ path: ["fieldName"], ... })` 指定声明字段路径时，解码阶段自动将首段翻译为该字段的外部 DTO 键名，编码阶段保持模型业务键名。
-- **按标签分发的多态联合（`Model.union`）**：要求各分支模型均声明同一必填字面量判别键（由 `literal` 定义，且映射至一致的外部键名；经 `.refine` / `.check` / `.normalize` 包裹后不再视为静态判别键）。解码按外部判别键 $O(1)$ 查表分发；编码通过自有属性或原型链 getter 读取业务判别键并分发到对应分支。
-
-### 工厂派生与所有权
-
-- `Model.withFactory(fn)` 基于原字段契约派生新模型，仅替换最终构造步骤；连续调用 `withFactory(f).withFactory(g)` 时以 `g` 替换 `f`，回调始终接收基础字段数据 `Data`。
-- 对象模型与数组在编解码时均生成新容器；`InferData` 的字段标记为静态 `readonly` 类型，运行时不对值执行隐式深度冻结。
-
-## 原始标量介质切换与日期时间契约
-
-### 原始标量 `.fromString()` 收敛规则
-
-- **数值与大整数（`number` / `int` / `bigint`）**：解码拒绝空串、首尾空白、非数字后缀及越界文本（`int` 仅接受十进制安全整数文本，`number` 接受十进制与科学计数法有限浮点数文本，`bigint` 仅接受十进制整数文本）；`-0` 与 `"-0"` 统一归一为规范零值 `0` 与 `"0"`，确保 `decode(encode(v)) ≡ v`。
-- **布尔文本（`boolean().fromString()`）**：默认大小写不敏感匹配 `"true"` / `"false"` 并编码写出小写首词；通过 `.tokens(truthy, falsy)` 自定义非空不交叠词表时，输入词表在定义期防御性拷贝冻结，编码始终收敛至各自首词。
-
-### 日期时间契约
-
-`isoDateTime()` 以原生 `Date` 表达毫秒精度的确定时间点：
-
-- **解码格式**：要求完整日期、`T`、时分秒与显式时区偏移（`Z` 或 `-23:59` 至 `+23:59`）；年份支持四位数字或带正负号的六位扩展年份（拒绝 `-000000`）。
-- **日历与范围校验**：先按输入字面值校验公历闰年与月日合法性，再将亚毫秒小数截断为毫秒并按偏移换算为 UTC；超出原生 `Date` 可表示范围（距 Unix 纪元超过 `±8_640_000_000_000_000` 毫秒）时报 `date.out_of_range`。
-- **编码格式**：通过 `Date.prototype.toISOString` 统一输出毫秒精度的 UTC 字符串（`0000`–`9999` 年输出四位年份，其余范围输出带符号六位年份），确保任意有效 `Date`（含跨上下文实例与自定义子类）均可无损往返。
-
-## 设计边界
-
-为守住双向可逆性、作用域正交与零依赖原则，系统确立以下边界约束：
-
-- **同步确定性执行**：所有 `Codec` 与 `Model` 均为同步纯计算，I/O 与远程存在性校验归属应用服务层。
-- **显式可逆变形**：跨类型转换须同时提供正向 `decode` 与反向 `encode`，不引入单向转换或隐式宽泛强转。
-- **缺键补全与值错误分离**：`.default()` 仅作用于父对象缺键场景，已存在键的值违规始终显式报告错误。
-- **模型派生替代方向开关**：读写契约差异通过 `pick`、`omit`、`partial`、`extend` 派生独立模型表达，不在单字段引入读写方向开关。
-- **显式动态载荷与单层可选化**：动态扩展数据须显式声明为 `unknown()` 或 `recordOf(unknown())`，局部更新可选化保持单层明确边界。
-- **外部无侵入装配与稳定错误码**：领域 `class` 经由 `withFactory` 从外部构造；校验失败统一输出遵循 `<domain>.<reason>` 三层互斥规则的稳定 `issue.code`（`IssueCode`）与冻结的最小结构化 `issue.params`，供上层映射多语言文案。
+- **原始标量 `.fromString()`**：`number`、`int`、`bigint` 解码严格拒绝空串、首尾空白、十六进制/八进制前缀与越界文本，`-0` 与 `"-0"` 统一归一为 `0` 与 `"0"`；`boolean().fromString()` 默认大小写不敏感匹配 `"true"` / `"false"` 并编码写出首词。
+- **日期时间（`isoDateTime`）**：要求完整日期、`T`、时分秒与显式时区偏移（`Z` 或 `±HH:mm`），校验公历闰年与大小月天数，编码统一通过 `Date.prototype.toISOString` 输出毫秒精度 UTC 字符串。
+- **严格 URL（`url`）**：要求不含控制字符、空白、反斜杠及 RFC 3986 未转义非法字符的合法绝对 URL，对 `http:` / `https:` / `ws:` / `wss:` / `ftp:` 强制要求非空双斜杠宿主名，并通过 `.protocols(...)` 或 `.https()` 执行协议白名单守卫；`url()` 对合法原串做原样对称保留，若业务需统一主机名大小写或默认斜杠可显式串联 `.normalize(u => new URL(u).href)`。
+- **严格 JSON 树（`jsonString` / `jsonOf`）**：`jsonString()` 类型为 `Codec<JsonValue, string>`，双端递归校验纯 JSON 值树（仅允许普通对象、数组、字符串、布尔、`null` 与有限数值，拒绝自定义类实例、`undefined`、`NaN`、`±Infinity`、`bigint`、循环引用及不可序列化的 `toJSON` 伪装，getter 异常原样重抛，失败精确报告子路径并将 `-0` 归一为 `0`）；`jsonOf(codec)` 在编译期通过 `JsonCompatible` 拦截外部类型不可 JSON 化的规则。

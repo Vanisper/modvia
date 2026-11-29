@@ -5,8 +5,8 @@
 ## 工作原则
 
 - 核心包保持零运行时依赖，不引入 HTTP、UI、缓存或平台耦合；第三方生态桥接（如 `@modvia/zod`）必须在独立包中通过 `peerDependencies` 承接。
-- 严守单向分层：`src/shared`（无领域工具）→ `src/scalars`（零 `Codec` 耦合的纯标量计算原子）→ `src/codec`（纯粹双向编解码引擎与算子）→ `src/primitives`（原始标量编解码器）、`src/formats`（领域格式规则）与 `src/model`（领域模型层），下层及平级模块不得违规互引。
-- 双向收敛与操作三分：严格区分跨表示变形（Morph，须给出可逆双向映射，禁引单向 `transform` 或隐式 `coerce`）、同类型规范化（Normalize，两端共同维持幂等规范形态）与域内精化（Refine / Check，进出对称守卫），确保合法业务值满足往返收敛律。
+- 严守单向分层：`src/shared`（无领域工具）→ `src/scalars`（零 `Codec` 耦合的纯标量计算原子）→ `src/codec`（纯粹双向编解码引擎与容器算子）→ `src/primitives`（原始标量编解码器）、`src/formats`（领域格式规则）与 `src/model`（领域模型层），下层及平级模块不得违规互引。
+- 双向收敛与操作三分：严格区分跨表示变形（Morph，须给出可逆双向映射，禁引单向 `transform` 或隐式 `coerce`）、同类型规范化（Normalize，两端共同维持幂等规范形态）与域内精化（Refine / Check，进出对称守卫），统一 `-0 → 0` 零值语义，确保满足闭合律、规范不动点律与一步编码规范化律。
 - 派生优于开关：通过不可变派生方法返回新定义，不引入 `partial`/`mode`/`raw` 类配置开关。
 - 正向设计优先：代码与文档始终从当前一致的体系出发直接表述契约，不堆叠历史兼容补丁或返工说明；内部模块各自导出自身定义，消费方直接从定义处导入，不做中间模块二次转出（re-export）。
 - 公共行为用测试锁定：新语义先补公共入口的用例，再扩展实现。
@@ -16,7 +16,7 @@
 ## 操作事实
 
 - `vp run ready` 顺序为 构建 → 检查 → 测试：构建阶段同步执行 `publint` 与 `attw` 包出口体检，产物测试通过包出口消费 `dist`（含 `modvia`、`modvia/codec`、`modvia/formats`、`@modvia/json-schema` 与 `@modvia/zod`），顺序是依赖不是风格。
-- `vp run bench` 构建产物后以原生 Node ESM 运行基准套件（`packages/modvia/benchmarks` 与 `packages/zod/benchmarks`）；`*.bench.ts` 与常规单测隔离执行，但纳入 `vp check` 静态与类型守卫。
+- `vp run bench` 构建产物后通过 `vp test bench --run` 运行基准套件（`packages/modvia/benchmarks` 与 `packages/zod/benchmarks`）；`*.bench.ts` 与常规单测隔离执行，但纳入 `vp check` 静态与类型守卫。
 - 提交遵循 Conventional Commits：type/scope 用英文，subject 跟随仓库语言。
 
 <!--VITE PLUS START-->
