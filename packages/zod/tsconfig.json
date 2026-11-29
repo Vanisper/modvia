@@ -7,6 +7,7 @@
     "moduleResolution": "nodenext",
     "types": [],
     "strict": true,
+    "exactOptionalPropertyTypes": true,
     "noUnusedLocals": true,
     "declaration": true,
     "noEmit": true,
@@ -15,5 +16,7 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": true,
     "skipLibCheck": true
-  }
+  },
+  "include": ["src"],
+  "exclude": ["dist", "node_modules"]
 }
