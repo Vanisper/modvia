@@ -15,14 +15,16 @@ describe("@modvia/json-schema packaged artifact", () => {
           displayName: string().nonEmpty().maxLength(32).describe("Member display name"),
           seatLimit: int().min(1).default(5),
         },
-      }).describe("Create member payload"),
+      })
+        .strict()
+        .describe("Create member payload"),
     );
 
     expect(toJsonSchema(CreateMember, { target: "openapi-3.0" })).toStrictEqual({
       type: "object",
       description: "Create member payload",
       properties: {
-        member_email: { type: "string", format: "email", maxLength: 254 },
+        member_email: { type: "string" },
         display_name: {
           type: "string",
           minLength: 1,
@@ -36,7 +38,11 @@ describe("@modvia/json-schema packaged artifact", () => {
     });
 
     expect(CreateMember["~standard"].jsonSchema.output({ target: "draft-2020-12" })).toMatchObject({
+      properties: {
+        memberEmail: { type: "string", format: "email", maxLength: 254 },
+      },
       required: ["memberEmail", "displayName", "seatLimit"],
+      additionalProperties: false,
     });
   });
 });

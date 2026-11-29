@@ -1,4 +1,11 @@
-import { Codec, Field, type CodecDescriptor, type CodecOrField, type LiteralValue } from "modvia";
+import {
+  Codec,
+  Field,
+  type CodecDescriptor,
+  type CodecOrField,
+  type LiteralValue,
+  type StandardCodec,
+} from "modvia/codec";
 import type {
   JsonSchemaObject,
   JsonSchemaSide,
@@ -8,10 +15,46 @@ import type {
 
 const DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema";
 const DRAFT_07_URI = "http://json-schema.org/draft-07/schema#";
+const ISO_TIME_PATTERN = "^(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?$";
+const FINITE_NUMBER_TEXT_PATTERN = "^[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?$";
+const AUTHORITY_PROTOCOLS = new Set(["http:", "https:", "ws:", "wss:", "ftp:"]);
+const UNSUPPORTED_SCHEMA_REGEX_FLAGS = /[imsv]/;
+
+const extendedOrigins = new WeakMap<object, StandardCodec>();
+
+/** 登记经 withJsonSchema 包装的实例与其源 Codec 的对应关系，确保自引用递归环共享同一节点身份 */
+export function registerExtendedOrigin(extended: object, origin: StandardCodec): void {
+  let root: StandardCodec = origin;
+  while (extendedOrigins.has(root)) {
+    root = extendedOrigins.get(root)!;
+  }
+  extendedOrigins.set(extended, root);
+}
+
+function unwrapOrigin(codec: StandardCodec): StandardCodec {
+  let current = codec;
+  while (extendedOrigins.has(current)) {
+    current = extendedOrigins.get(current)!;
+  }
+  return current;
+}
+
+function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (key !== "__proto__" && !(key in target)) {
+    target[key] = value;
+    return;
+  }
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
 
 interface ConversionContext {
   readonly target: JsonSchemaTarget;
-  readonly additionalProperties: boolean;
+  readonly additionalProperties: boolean | undefined;
   readonly strict: boolean;
   readonly activeStack: Set<string>;
   readonly defNames: Map<string, string>;
@@ -22,9 +65,9 @@ interface ConversionContext {
 }
 
 /**
- * 将任意 Modvia Codec、Field 或 Model 导出为标准 JSON Schema / OpenAPI Schema 对象
+ * 将任意标准 Modvia Codec、Field 或 Model 导出为标准 JSON Schema / OpenAPI Schema 对象
  *
- * @description 默认导出外部传输侧（side: "dto"），自动应用字段 .alias() / 模型级 alias 策略、默认值可选化及 isoDateTime 字符串格式
+ * @description 默认导出外部传输侧（side: "dto"），自动应用字段 .alias() / 模型级 alias 策略、默认值可选化及传输层字符串格式
  */
 export function toJsonSchema(
   codec: CodecOrField,
@@ -33,7 +76,7 @@ export function toJsonSchema(
   const target = normalizeTarget(options.target ?? "draft-2020-12");
   const side: JsonSchemaSide = options.side ?? "dto";
   const includeSchemaUri = options.includeSchemaUri ?? true;
-  const additionalProperties = options.additionalProperties ?? false;
+  const additionalProperties = options.additionalProperties;
   const strict = Boolean(options.strict);
 
   const context: ConversionContext = {
@@ -58,14 +101,16 @@ export function toJsonSchema(
     output.$schema = DRAFT_07_URI;
   }
 
-  Object.assign(output, rootBody);
+  for (const key of Object.keys(rootBody)) {
+    setOwnProperty(output, key, rootBody[key]);
+  }
 
   if (context.defs.size > 0) {
     const defsObject: Record<string, JsonSchemaObject> = {};
     for (const [name, schema] of context.defs) {
-      defsObject[name] = schema;
+      setOwnProperty(defsObject, name, schema);
     }
-    output[defsKey] = defsObject;
+    setOwnProperty(output, defsKey, defsObject);
   }
 
   return output;
@@ -80,8 +125,12 @@ function normalizeTarget(raw: string): JsonSchemaTarget {
   );
 }
 
-function getNodeKey(codec: CodecOrField, side: JsonSchemaSide, context: ConversionContext): string {
-  const targetObj = Field.is(codec) ? codec.codec : codec;
+function getNodeKey(
+  codec: StandardCodec,
+  side: JsonSchemaSide,
+  context: ConversionContext,
+): string {
+  const targetObj = unwrapOrigin(codec);
   let id = context.codecIds.get(targetObj);
   if (id === undefined) {
     id = context.nextCodecId++;
@@ -95,6 +144,18 @@ function makeRef(defName: string, target: JsonSchemaTarget): JsonSchemaObject {
   return { $ref: `${prefix}/${defName}` };
 }
 
+function attachDescription(
+  schema: JsonSchemaObject,
+  description: string | undefined,
+  target: JsonSchemaTarget,
+): JsonSchemaObject {
+  if (description === undefined) return schema;
+  if ("$ref" in schema && (target === "draft-07" || target === "openapi-3.0")) {
+    return { allOf: [schema], description };
+  }
+  return { ...schema, description };
+}
+
 function convertNode(
   codec: CodecOrField,
   side: JsonSchemaSide,
@@ -102,9 +163,7 @@ function convertNode(
 ): JsonSchemaObject {
   if (Field.is(codec)) {
     const innerSchema = convertNode(codec.codec, side, context);
-    return codec.description !== undefined
-      ? { ...innerSchema, description: codec.description }
-      : innerSchema;
+    return attachDescription(innerSchema, codec.description, context.target);
   }
 
   const descriptor = Codec.inspect(codec);
@@ -112,9 +171,7 @@ function convertNode(
   // lazy 节点先穿透到实际目标 Codec，再统一按目标身份检测递归环
   if (descriptor.kind === "lazy") {
     const resolvedSchema = convertNode(descriptor.resolve(), side, context);
-    return descriptor.description !== undefined
-      ? { ...resolvedSchema, description: descriptor.description }
-      : resolvedSchema;
+    return attachDescription(resolvedSchema, descriptor.description, context.target);
   }
 
   const nodeKey = getNodeKey(codec, side, context);
@@ -124,6 +181,11 @@ function convertNode(
   }
 
   if (context.activeStack.has(nodeKey)) {
+    if (context.target === "openapi-3.0") {
+      throw new TypeError(
+        'Recursive schemas require local $defs which are not supported in standalone target "openapi-3.0"; use "draft-2020-12" or "draft-07"',
+      );
+    }
     let defName = existingDef;
     if (defName === undefined) {
       defName = `def_${context.nextDefIndex++}`;
@@ -155,10 +217,48 @@ function convertDescriptor(
   context: ConversionContext,
 ): JsonSchemaObject {
   const schema = buildDescriptorSchema(descriptor, side, context);
-  if (descriptor.description !== undefined) {
-    return { ...schema, description: descriptor.description };
+  return attachDescription(schema, descriptor.description, context.target);
+}
+
+function buildProtocolPattern(protocols: readonly string[]): string {
+  const branches = protocols.map((protocol) => {
+    const schemeBody = protocol.endsWith(":") ? protocol.slice(0, -1) : protocol;
+    const normalizedScheme = `${schemeBody.toLowerCase()}:`;
+    const caseInsensitiveScheme = schemeBody
+      .split("")
+      .map((ch) => {
+        const lower = ch.toLowerCase();
+        const upper = ch.toUpperCase();
+        return lower !== upper ? `[${lower}${upper}]` : escapeRegexChar(ch);
+      })
+      .join("");
+    return AUTHORITY_PROTOCOLS.has(normalizedScheme)
+      ? `${caseInsensitiveScheme}://[^/\\\\\\s]`
+      : `${caseInsensitiveScheme}:`;
+  });
+  return `^(?:${branches.join("|")})`;
+}
+
+function escapeRegexChar(ch: string): string {
+  return /[.+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+}
+
+function extractStaticStringKeys(codec: StandardCodec): readonly string[] | undefined {
+  const descriptor = Codec.inspect(codec);
+  if (descriptor.kind === "literal") {
+    return descriptor.values.every((v): v is string => typeof v === "string")
+      ? descriptor.values
+      : undefined;
   }
-  return schema;
+  if (descriptor.kind === "or") {
+    if (!descriptor.literals.every((v): v is string => typeof v === "string")) {
+      return undefined;
+    }
+    const inner = extractStaticStringKeys(descriptor.base);
+    if (inner === undefined) return undefined;
+    return [...new Set([...inner, ...descriptor.literals])];
+  }
+  return undefined;
 }
 
 function buildDescriptorSchema(
@@ -169,10 +269,45 @@ function buildDescriptorSchema(
   switch (descriptor.kind) {
     case "string": {
       const schema: JsonSchemaObject = { type: "string" };
-      if (descriptor.format !== undefined) schema.format = descriptor.format;
+      // DTO 入参侧若开启了对称 trim，原始传输字符串允许携带首尾空白，长度、正则与邮箱词法仅对裁剪后结果成立
+      if (side === "dto" && descriptor.trim === true) {
+        return schema;
+      }
+
+      const patterns: string[] = [];
+      if (descriptor.format === "time") {
+        patterns.push(ISO_TIME_PATTERN);
+      } else if (descriptor.format !== undefined) {
+        schema.format = descriptor.format;
+      }
+
       if (descriptor.minLength !== undefined) schema.minLength = descriptor.minLength;
       if (descriptor.maxLength !== undefined) schema.maxLength = descriptor.maxLength;
-      if (descriptor.pattern !== undefined) schema.pattern = descriptor.pattern;
+
+      if (descriptor.protocols !== undefined && descriptor.protocols.length > 0) {
+        patterns.push(buildProtocolPattern(descriptor.protocols));
+      }
+
+      if (descriptor.pattern !== undefined) {
+        if (
+          descriptor.patternFlags !== undefined &&
+          UNSUPPORTED_SCHEMA_REGEX_FLAGS.test(descriptor.patternFlags)
+        ) {
+          if (context.strict) {
+            throw new TypeError(
+              `Regular expression flags "${descriptor.patternFlags}" cannot be represented in JSON Schema pattern`,
+            );
+          }
+        } else {
+          patterns.push(descriptor.pattern);
+        }
+      }
+
+      if (patterns.length === 1) {
+        schema.pattern = patterns[0];
+      } else if (patterns.length > 1) {
+        schema.allOf = patterns.map((pattern) => ({ pattern }));
+      }
       return schema;
     }
     case "number":
@@ -208,9 +343,10 @@ function buildDescriptorSchema(
     }
     case "numericString": {
       if (side === "dto") {
-        return descriptor.numericKind === "number"
-          ? { type: "string" }
-          : { type: "string", pattern: "^[+-]?\\d+$" };
+        return {
+          type: "string",
+          pattern: descriptor.numericKind === "number" ? FINITE_NUMBER_TEXT_PATTERN : "^[+-]?\\d+$",
+        };
       }
       if (descriptor.numericKind === "bigint") {
         if (context.strict) {
@@ -261,6 +397,11 @@ function buildDescriptorSchema(
       return schema;
     }
     case "tuple": {
+      if (context.target === "openapi-3.0") {
+        throw new TypeError(
+          'Positional tuple schemas are not supported in target "openapi-3.0"; use "draft-2020-12" or "draft-07"',
+        );
+      }
       const itemSchemas = descriptor.items.map((item) => convertNode(item, side, context));
       if (context.target === "draft-2020-12") {
         return {
@@ -275,7 +416,7 @@ function buildDescriptorSchema(
         items: itemSchemas,
         minItems: itemSchemas.length,
         maxItems: itemSchemas.length,
-        ...(context.target === "draft-07" ? { additionalItems: false } : {}),
+        additionalItems: false,
       };
     }
     case "record": {
@@ -286,15 +427,16 @@ function buildDescriptorSchema(
           additionalProperties: valueSchema,
         };
       }
-      const keyDescriptor = Codec.inspect(descriptor.key);
       if (context.target === "openapi-3.0") {
-        if (
-          keyDescriptor.kind === "literal" &&
-          keyDescriptor.values.every((value): value is string => typeof value === "string")
-        ) {
+        const literalKeys = extractStaticStringKeys(descriptor.key);
+        if (literalKeys !== undefined) {
           const properties: Record<string, JsonSchemaObject> = {};
-          for (const key of keyDescriptor.values) {
-            properties[key] = valueSchema;
+          for (const key of literalKeys) {
+            setOwnProperty(
+              properties,
+              key,
+              cloneCustomSchema(valueSchema, context) as JsonSchemaObject,
+            );
           }
           return {
             type: "object",
@@ -302,14 +444,20 @@ function buildDescriptorSchema(
             additionalProperties: false,
           };
         }
+        if (context.strict) {
+          throw new TypeError(
+            'Constrained record key schemas (propertyNames) are not supported in strict target "openapi-3.0"',
+          );
+        }
         return {
           type: "object",
           additionalProperties: valueSchema,
         };
       }
+      const keySchema = convertNode(descriptor.key, side, context);
       return {
         type: "object",
-        propertyNames: convertNode(descriptor.key, side, context),
+        propertyNames: keySchema,
         additionalProperties: valueSchema,
       };
     }
@@ -321,6 +469,12 @@ function buildDescriptorSchema(
         descriptor.literals[0] === null &&
         typeof baseSchema.type === "string"
       ) {
+        if (Array.isArray(baseSchema.enum)) {
+          const enumWithNull = baseSchema.enum.includes(null)
+            ? [...(baseSchema.enum as unknown[])]
+            : [...(baseSchema.enum as unknown[]), null];
+          return { ...baseSchema, enum: enumWithNull, nullable: true };
+        }
         return { ...baseSchema, nullable: true };
       }
       const literalBranches = descriptor.literals.map((lit) => convertSingleLiteral(lit, context));
@@ -332,15 +486,9 @@ function buildDescriptorSchema(
       };
     }
     case "taggedUnion": {
-      const oneOf = descriptor.branches.map((branch) => convertNode(branch, side, context));
-      if (context.target === "openapi-3.0") {
-        const propertyName = side === "dto" ? descriptor.externalKey : descriptor.discriminator;
-        return {
-          oneOf,
-          discriminator: { propertyName },
-        };
-      }
-      return { oneOf };
+      return {
+        oneOf: descriptor.branches.map((branch) => convertNode(branch, side, context)),
+      };
     }
     case "model": {
       const properties: Record<string, JsonSchemaObject> = {};
@@ -352,18 +500,19 @@ function buildDescriptorSchema(
           side === "dto" && typeof fieldMeta?.source === "string" ? fieldMeta.source : internalKey;
         const presence = fieldMeta?.presence ?? "required";
 
-        properties[propName] = convertNode(entry, side, context);
+        setOwnProperty(properties, propName, convertNode(entry, side, context));
 
         if (presence === "required" || (side === "data" && presence === "defaulted")) {
           required.push(propName);
         }
       }
 
+      const additionalProps = descriptor.strict ? false : context.additionalProperties;
       return {
         type: "object",
         properties,
         ...(required.length > 0 ? { required } : {}),
-        additionalProperties: descriptor.strict ? false : context.additionalProperties,
+        ...(additionalProps !== undefined ? { additionalProperties: additionalProps } : {}),
       };
     }
     case "refined": {
@@ -381,18 +530,7 @@ function buildDescriptorSchema(
     case "custom": {
       const schemaFragment = side === "dto" ? descriptor.encodedSchema : descriptor.decodedSchema;
       if (schemaFragment !== undefined) {
-        const cloned: JsonSchemaObject = { ...schemaFragment };
-        if (context.target === "openapi-3.0") {
-          if (typeof cloned.exclusiveMinimum === "number") {
-            cloned.minimum = cloned.exclusiveMinimum;
-            cloned.exclusiveMinimum = true;
-          }
-          if (typeof cloned.exclusiveMaximum === "number") {
-            cloned.maximum = cloned.exclusiveMaximum;
-            cloned.exclusiveMaximum = true;
-          }
-        }
-        return cloned;
+        return cloneCustomSchema(schemaFragment, context) as JsonSchemaObject;
       }
       if (context.strict) {
         throw new TypeError(
@@ -404,41 +542,141 @@ function buildDescriptorSchema(
   }
 }
 
+function cloneCustomSchema(value: unknown, context: ConversionContext): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneCustomSchema(item, context));
+  }
+  if (typeof value === "object" && value !== null) {
+    const source = value as Record<string, unknown>;
+    if (context.target === "openapi-3.0") {
+      return cloneCustomSchemaForOpenApi30(source, context);
+    }
+    const copy: Record<string, unknown> = {};
+    for (const key of Object.keys(source)) {
+      setOwnProperty(copy, key, cloneCustomSchema(source[key], context));
+    }
+    return copy;
+  }
+  return value;
+}
+
+function cloneCustomSchemaForOpenApi30(
+  source: Record<string, unknown>,
+  context: ConversionContext,
+): Record<string, unknown> {
+  if ("const" in source) {
+    const constVal = source.const;
+    if (
+      constVal === null ||
+      typeof constVal === "string" ||
+      typeof constVal === "number" ||
+      typeof constVal === "boolean"
+    ) {
+      return convertSingleLiteral(constVal, context);
+    }
+  }
+  if (source.type === "null") {
+    return convertSingleLiteral(null, context);
+  }
+
+  const copy: Record<string, unknown> = {};
+  let numericExclusiveMin: number | undefined;
+  let numericExclusiveMax: number | undefined;
+
+  for (const key of Object.keys(source)) {
+    const val = source[key];
+    if (key === "exclusiveMinimum" && typeof val === "number") {
+      numericExclusiveMin = val;
+      continue;
+    }
+    if (key === "exclusiveMaximum" && typeof val === "number") {
+      numericExclusiveMax = val;
+      continue;
+    }
+    if (key === "type" && Array.isArray(val)) {
+      const nonNullTypes = val.filter((t): t is string => typeof t === "string" && t !== "null");
+      if (val.includes("null") && nonNullTypes.length === 1) {
+        setOwnProperty(copy, "type", nonNullTypes[0]);
+        setOwnProperty(copy, "nullable", true);
+        continue;
+      }
+    }
+    if (key === "prefixItems" || key === "propertyNames" || key === "$defs") {
+      if (context.strict) {
+        throw new TypeError(
+          `Custom schema keyword "${key}" is not supported in strict target "openapi-3.0"`,
+        );
+      }
+      continue;
+    }
+    setOwnProperty(copy, key, cloneCustomSchema(val, context));
+  }
+
+  if (numericExclusiveMin !== undefined) {
+    const existingMin = typeof copy.minimum === "number" ? copy.minimum : undefined;
+    if (existingMin === undefined || numericExclusiveMin >= existingMin) {
+      setOwnProperty(copy, "minimum", numericExclusiveMin);
+      setOwnProperty(copy, "exclusiveMinimum", true);
+    }
+  }
+  if (numericExclusiveMax !== undefined) {
+    const existingMax = typeof copy.maximum === "number" ? copy.maximum : undefined;
+    if (existingMax === undefined || numericExclusiveMax <= existingMax) {
+      setOwnProperty(copy, "maximum", numericExclusiveMax);
+      setOwnProperty(copy, "exclusiveMaximum", true);
+    }
+  }
+  return copy;
+}
+
 function convertLiterals(
   values: readonly LiteralValue[],
   context: ConversionContext,
 ): JsonSchemaObject {
   if (values.length === 1) {
-    return convertSingleLiteral(values[0], context);
+    return convertSingleLiteral(values[0]!, context);
   }
-  const hasUndefined = values.some((v) => v === undefined);
-  if (hasUndefined && context.strict) {
-    throw new TypeError("Literal undefined cannot be represented in strict JSON Schema");
-  }
-  const jsonSafe = values.filter((v) => v !== undefined && !Number.isNaN(v));
-  if (jsonSafe.length === 0) return {};
+  const hasNull = values.includes(null);
+  const nonNull = values.filter((v): v is Exclude<LiteralValue, null> => v !== null);
 
-  const firstType = jsonPrimitiveType(jsonSafe[0]);
-  const homogeneous =
-    firstType !== null && jsonSafe.every((v) => jsonPrimitiveType(v) === firstType);
-  if (homogeneous && firstType !== "null") {
-    return { type: firstType, enum: [...jsonSafe] };
+  if (nonNull.length > 0) {
+    const nonNullTypes = nonNull.map(jsonPrimitiveType);
+    let unifiedType: string | null = nonNullTypes[0] ?? null;
+    for (let i = 1; i < nonNullTypes.length; i++) {
+      const t = nonNullTypes[i] ?? null;
+      if (t === unifiedType) continue;
+      if (
+        (unifiedType === "integer" && t === "number") ||
+        (unifiedType === "number" && t === "integer")
+      ) {
+        unifiedType = "number";
+        continue;
+      }
+      unifiedType = null;
+      break;
+    }
+
+    if (unifiedType !== null && unifiedType !== "null") {
+      if (!hasNull) {
+        return { type: unifiedType, enum: [...values] };
+      }
+      if (context.target === "openapi-3.0") {
+        return { type: unifiedType, nullable: true, enum: [...values] };
+      }
+    }
   }
-  return { enum: [...jsonSafe] };
+
+  if (context.target === "openapi-3.0" && hasNull) {
+    return { anyOf: values.map((v) => convertSingleLiteral(v, context)) };
+  }
+  return { enum: [...values] };
 }
 
-function convertSingleLiteral(
-  value: LiteralValue | undefined,
-  context: ConversionContext,
-): JsonSchemaObject {
-  if (value === undefined || Number.isNaN(value)) {
-    if (context.strict) {
-      throw new TypeError(`Literal ${String(value)} cannot be represented in strict JSON Schema`);
-    }
-    return {};
-  }
+function convertSingleLiteral(value: LiteralValue, context: ConversionContext): JsonSchemaObject {
   if (value === null) {
-    return context.target === "openapi-3.0" ? { nullable: true } : { type: "null" };
+    return context.target === "openapi-3.0"
+      ? { type: "string", nullable: true, enum: [null] }
+      : { type: "null" };
   }
   const primitiveType = jsonPrimitiveType(value);
   if (context.target === "openapi-3.0") {
@@ -447,7 +685,7 @@ function convertSingleLiteral(
   return { const: value };
 }
 
-function jsonPrimitiveType(value: LiteralValue | undefined): string | null {
+function jsonPrimitiveType(value: LiteralValue): string | null {
   if (value === null) return "null";
   if (typeof value === "string") return "string";
   if (typeof value === "boolean") return "boolean";
