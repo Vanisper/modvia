@@ -6,25 +6,35 @@ export interface BooleanTokenTable {
   readonly falsySet: ReadonlySet<string>;
 }
 
+export function assertBooleanTokenArray(
+  list: unknown,
+  label: "truthy" | "falsy",
+): readonly [string, ...string[]] {
+  if (!Array.isArray(list)) {
+    throw new TypeError(`${label} list must be an array of strings`);
+  }
+  if (list.length === 0) {
+    throw new RangeError(`${label} list must contain at least one string`);
+  }
+  for (const token of list) {
+    if (typeof token !== "string") {
+      throw new TypeError("Boolean string tokens must be strings");
+    }
+    if (token.length === 0) {
+      throw new RangeError("Boolean string tokens must be non-empty strings");
+    }
+  }
+  return Object.freeze([...list]) as unknown as readonly [string, ...string[]];
+}
+
 export function compileBooleanTokens(
   rawTruthy: readonly [string, ...string[]],
   rawFalsy: readonly [string, ...string[]],
   caseSensitive: boolean,
 ): BooleanTokenTable {
-  if (!Array.isArray(rawTruthy) || rawTruthy.length === 0) {
-    throw new RangeError("truthy list must contain at least one string");
-  }
-  if (!Array.isArray(rawFalsy) || rawFalsy.length === 0) {
-    throw new RangeError("falsy list must contain at least one string");
-  }
-  const normalizeToken = (token: string): string => {
-    if (typeof token !== "string" || token.length === 0) {
-      throw new TypeError("Boolean string tokens must be non-empty strings");
-    }
-    return caseSensitive ? token : token.toLowerCase();
-  };
-  const frozenTruthy = Object.freeze([...rawTruthy]) as readonly [string, ...string[]];
-  const frozenFalsy = Object.freeze([...rawFalsy]) as readonly [string, ...string[]];
+  const frozenTruthy = assertBooleanTokenArray(rawTruthy, "truthy");
+  const frozenFalsy = assertBooleanTokenArray(rawFalsy, "falsy");
+  const normalizeToken = (token: string): string => (caseSensitive ? token : token.toLowerCase());
   const truthySet = new Set(frozenTruthy.map(normalizeToken));
   const falsySet = new Set(frozenFalsy.map(normalizeToken));
   for (const token of truthySet) {

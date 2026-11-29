@@ -23,7 +23,7 @@ export function isValidIpv6(value: string): boolean {
   if (leftRaw === "" && halves.length === 1) return false;
 
   let trailingIpv4Groups = 0;
-  const tailContainer = rightParts.length > 0 ? rightParts : leftParts;
+  const tailContainer = halves.length === 2 ? rightParts : leftParts;
   const lastSegment = tailContainer[tailContainer.length - 1];
   if (lastSegment !== undefined && lastSegment.includes(".")) {
     if (!isValidIpv4(lastSegment)) return false;

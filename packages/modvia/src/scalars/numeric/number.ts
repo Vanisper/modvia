@@ -1,22 +1,34 @@
-const numberTextPattern = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const numberTextRegex = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 export function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-export function assertFiniteNumber(value: number, label: string): void {
-  if (!isFiniteNumber(value)) {
+export function assertFiniteNumber(value: number, label: string): number {
+  if (typeof value !== "number") {
+    throw new TypeError(`${label} must be a number`);
+  }
+  if (!Number.isFinite(value)) {
     throw new RangeError(`${label} must be a finite number`);
   }
+  return value === 0 ? 0 : value;
 }
 
 export function parseFiniteNumberString(input: string): number | null {
-  if (!numberTextPattern.test(input)) return null;
+  if (!numberTextRegex.test(input)) return null;
   const parsed = Number(input);
   if (!Number.isFinite(parsed)) return null;
-  return Object.is(parsed, -0) ? 0 : parsed;
+  if (parsed === 0) {
+    const expIndex = input.search(/[eE]/);
+    const significand = expIndex === -1 ? input : input.slice(0, expIndex);
+    if (/[1-9]/.test(significand)) {
+      return null;
+    }
+    return 0;
+  }
+  return parsed;
 }
 
 export function formatFiniteNumber(value: number): string {
-  return Object.is(value, -0) ? "0" : String(value);
+  return value === 0 ? "0" : String(value);
 }
