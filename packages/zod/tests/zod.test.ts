@@ -5,28 +5,32 @@ import * as zMini from "zod/mini";
 import { zodCodec } from "../src/index.ts";
 
 describe("@modvia/zod — zodCodec", () => {
-  test("将对称 Zod 标量与对象规则桥接为双向 Codec，保留嵌套路径、description 与 zod.* 错误码", () => {
+  test("将对称 Zod 标量与对象规则桥接为双向 Codec，保留嵌套路径、结构化 params、description 与 JSON Schema 元数据", () => {
     const Email = zodCodec(z.email().describe("Primary contact email"));
-    expect(Codec.inspect(Email)).toStrictEqual({
+    const descriptor = Codec.inspect(Email);
+    expect(descriptor).toMatchObject({
       kind: "custom",
       format: "zod",
       description: "Primary contact email",
+      encodedSchema: { type: "string", format: "email" },
+      decodedSchema: { type: "string", format: "email" },
     });
+
     expect(Email.decode("user@example.com")).toBe("user@example.com");
     expect(Email.encode("user@example.com")).toBe("user@example.com");
     expect(Email.parse("user@example.com")).toBe("user@example.com");
     expect(Email.dump("user@example.com")).toBe("user@example.com");
     expect(Email.safeDecode("not-an-email")).toMatchObject({
       ok: false,
-      issues: [{ path: [], code: "zod.invalid_format" }],
+      issues: [{ path: [], code: "zod.invalid_format", params: { format: "email" } }],
     });
     expect(Email.safeParse(123)).toMatchObject({
       ok: false,
-      issues: [{ path: [], code: "zod.invalid_type" }],
+      issues: [{ path: [], code: "zod.invalid_type", params: { expected: "string" } }],
     });
     expect(Email.safeDump(123)).toMatchObject({
       ok: false,
-      issues: [{ path: [], code: "zod.invalid_type" }],
+      issues: [{ path: [], code: "zod.invalid_type", params: { expected: "string" } }],
     });
 
     const Contact = Model.define({
@@ -75,7 +79,7 @@ describe("@modvia/zod — zodCodec", () => {
     });
   });
 
-  test("原生支持 Zod v4 双向 z.codec 并与 Modvia 模型属性修饰无缝组合", () => {
+  test("原生支持 Zod v4 双向 z.codec、双端 -0 → 0 规范化与 Modvia 模型属性修饰", () => {
     const BigIntFromString = zodCodec(
       z.codec(z.string().regex(/^-?\d+$/), z.bigint(), {
         decode: (raw) => BigInt(raw),
@@ -87,7 +91,7 @@ describe("@modvia/zod — zodCodec", () => {
       alias: Alias.snakeCase,
       fields: {
         entryId: string(),
-        amountFen: BigIntFromString.default(() => 0n),
+        amountFen: BigIntFromString.default(0n),
         enabled: zodCodec(z.stringbool()).default(false),
       },
     });
@@ -102,8 +106,8 @@ describe("@modvia/zod — zodCodec", () => {
     }>();
     expectTypeOf<EntryDTO>().toMatchTypeOf<{
       entry_id: string;
-      amount_fen?: string;
-      enabled?: string;
+      amount_fen?: string | undefined;
+      enabled?: string | undefined;
     }>();
 
     const decoded = LedgerEntry.decode({
@@ -116,7 +120,6 @@ describe("@modvia/zod — zodCodec", () => {
       amountFen: 9007199254740993n,
       enabled: true,
     });
-    // z.stringbool() 满足规范形态收敛律：解码接受 "YES"，编码归一收敛为 "true"
     expect(LedgerEntry.encode(decoded)).toStrictEqual({
       entry_id: "e-1",
       amount_fen: "9007199254740993",
@@ -128,11 +131,52 @@ describe("@modvia/zod — zodCodec", () => {
       amountFen: 0n,
       enabled: false,
     });
+
+    // 双端 -0 规范化为 +0（含 z.readonly 冻结对象）
+    const Num = zodCodec(z.number());
+    expect(Object.is(Num.decode(-0), 0)).toBe(true);
+    expect(Object.is(Num.encode(-0), 0)).toBe(true);
+
+    const FrozenPoint = zodCodec(z.readonly(z.object({ x: z.number() })));
+    const decodedPoint = FrozenPoint.decode({ x: -0 });
+    expect(Object.is(decodedPoint.x, 0)).toBe(true);
+    expect(Object.isFrozen(decodedPoint)).toBe(true);
+
+    // Map、Set 与含 Symbol 自有属性的对象在 -0 → 0 归一时完整保留容器与符号属性
+    const MapNum = zodCodec(z.map(z.string(), z.number()));
+    expect(Object.is(MapNum.decode(new Map([["k", -0]])).get("k"), 0)).toBe(true);
+    const SetPoint = zodCodec(z.set(z.object({ x: z.number() })));
+    const setVal = [...SetPoint.decode(new Set([{ x: -0 }]))][0]!;
+    expect(Object.is(setVal.x, 0)).toBe(true);
+    const sym = Symbol("tag");
+    const SymObj = zodCodec(z.object({ x: z.number(), [sym]: z.string() }));
+    const symDecoded = SymObj.decode({ x: -0, [sym]: "kept" });
+    expect(Object.is(symDecoded.x, 0)).toBe(true);
+    expect(symDecoded[sym]).toBe("kept");
+
+    // bigint 字面量数组与自定义 refine params 完整保留在冻结的 issue.params 中
+    const BigLit = zodCodec(z.literal([1n, 2n]));
+    expect(BigLit.safeDecode(3n as never)).toMatchObject({
+      ok: false,
+      issues: [{ params: { values: [1n, 2n] } }],
+    });
+    const CustomParamStr = zodCodec(
+      z.string().refine((s) => s.length <= 2, { message: "too long", params: { maxChars: 2 } }),
+    );
+    expect(CustomParamStr.safeDecode("abcd")).toMatchObject({
+      ok: false,
+      issues: [{ code: "zod.custom", params: { params: { maxChars: 2 } } }],
+    });
   });
 
-  test("兼容轻量级 zod/mini 构造的校验规则与双向 codec", () => {
-    const MiniUuid = zodCodec(zMini.uuid());
+  test("兼容轻量级 zod/mini 构造的校验规则并读取 globalRegistry 描述元数据", () => {
+    const MiniUuid = zodCodec(zMini.uuid().check(zMini.describe("Mini UUID identifier")));
     const sample = "550e8400-e29b-41d4-a716-446655440000";
+    expect(Codec.inspect(MiniUuid)).toMatchObject({
+      kind: "custom",
+      format: "zod",
+      description: "Mini UUID identifier",
+    });
     expect(MiniUuid.decode(sample)).toBe(sample);
     expect(MiniUuid.safeDecode("bad-uuid")).toMatchObject({
       ok: false,
@@ -140,28 +184,72 @@ describe("@modvia/zod — zodCodec", () => {
     });
   });
 
-  test("定义期拒绝破坏双向可逆性的单向 transform、隐式 coerce、吞错 catch 与异步规则", () => {
-    const oneWay = z.string().transform((s) => s.length);
-    // @ts-expect-error 单向 transform 在编译期与定义期均被拦截
-    expect(() => zodCodec(oneWay)).toThrow(TypeError);
-
+  test("定义期与运行期全面拦截不可逆 transform、隐式 coerce、内层 default/prefault、catch、lazy 包装、checks 子规则与异步精化", () => {
     const coerced = z.coerce.number();
-    // @ts-expect-error 隐式有损 z.coerce 在编译期与定义期均被拦截
+    // @ts-expect-error 顶层隐式 unknown 强转（z.coerce.*）在编译期与定义期均被拦截
     expect(() => zodCodec(coerced)).toThrow(TypeError);
 
-    const swallowed = z.string().catch("fallback");
-    // @ts-expect-error 吞错 catch 在编译期与定义期均被拦截
-    expect(() => zodCodec(swallowed)).toThrow(TypeError);
+    const preprocessed = z.preprocess((val) => String(val), z.string());
+    // @ts-expect-error z.preprocess 顶层隐式输入 unknown 强转在编译期与定义期均被拦截
+    expect(() => zodCodec(preprocessed)).toThrow(TypeError);
 
-    // 嵌套在对象与联合内部的单向 transform 同样在定义期被拦截
-    const nestedOneWay = z.object({
-      count: z.string().transform((s) => Number(s)),
-    });
-    // @ts-expect-error 对象内部嵌套不可逆规则同样在编译期被拦截
-    expect(() => zodCodec(nestedOneWay)).toThrow(TypeError);
+    // 显式对称 z.unknown() 正常放行
+    const passthroughUnknown = zodCodec(z.unknown());
+    expect(passthroughUnknown.decode({ a: 1 })).toStrictEqual({ a: 1 });
 
-    const unionOneWay = z.union([z.string(), z.number().transform((n) => String(n))]);
-    expect(() => zodCodec(unionOneWay as never)).toThrow(TypeError);
+    // 单向 transform、吞错 catch、破坏收敛律的内层 default / prefault 均在定义期抛 TypeError
+    expect(() => zodCodec(z.string().transform((s) => s.length))).toThrow(TypeError);
+    expect(() => zodCodec(z.string().catch("fallback"))).toThrow(TypeError);
+    expect(() => zodCodec(z.string().default("fallback"))).toThrow(TypeError);
+    expect(() => zodCodec(z.string().prefault("fallback"))).toThrow(TypeError);
+
+    // 嵌套在对象、联合、z.lazy 与 z.property check 内部的不可逆节点同样在定义期被穿透拦截
+    expect(() =>
+      zodCodec(
+        z.object({
+          count: z.string().transform((s) => Number(s)),
+        }),
+      ),
+    ).toThrow(TypeError);
+
+    expect(() => zodCodec(z.union([z.string(), z.number().transform((n) => String(n))]))).toThrow(
+      TypeError,
+    );
+
+    expect(() => zodCodec(z.lazy(() => z.coerce.number() as z.ZodType<number, number>))).toThrow(
+      TypeError,
+    );
+
+    // TDZ 延迟求值的 z.lazy 在重复调用时持续拦截不可逆 Schema，绝不因首次异常清空校验队列
+    const DeferredBad = zodCodec(z.lazy(() => TdzCoerced));
+    const TdzCoerced = z.coerce.number() as unknown as z.ZodType<number, number>;
+    expect(() => DeferredBad.safeDecode("1" as never)).toThrow(TypeError);
+    expect(() => DeferredBad.safeDecode("1" as never)).toThrow(TypeError);
+
+    const hiddenSym = Symbol("hidden");
+    expect(() =>
+      zodCodec(z.object({ [hiddenSym]: z.string().transform((s) => s.length) })),
+    ).toThrow(TypeError);
+
+    expect(() =>
+      zodCodec(
+        z
+          .object({ count: z.number() })
+          .check(z.property("count", z.coerce.number() as z.ZodType<number, number>)),
+      ),
+    ).toThrow(TypeError);
+
+    expect(() =>
+      zodCodec(
+        z
+          .object({ count: z.number() })
+          .check(z.properties({ count: z.coerce.number() as z.ZodType<number, number> })),
+      ),
+    ).toThrow(TypeError);
+
+    // z.function() 与非 Zod 对象在定义期抛 TypeError
+    expect(() => zodCodec(z.function() as never)).toThrow(TypeError);
+    expect(() => zodCodec({} as never)).toThrow(TypeError);
 
     // 异步 refine 在执行期明确报 TypeError 拒绝
     const asyncRefined = zodCodec(z.string().refine(async (val) => val.length > 0, "async check"));

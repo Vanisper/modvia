@@ -1,1 +1,1 @@
-export * from "./zod.ts";
+export { zodCodec, type ReversibleZodSchema } from "./zod.ts";
