@@ -1,14 +1,19 @@
 import { describe, expect, test } from "vite-plus/test";
 import { jsonOf } from "../../src/formats.ts";
 import {
+  Alias,
   arrayOf,
   bigint,
   boolean,
   Codec,
   int,
+  literal,
   Model,
   number,
+  recordOf,
   string,
+  tupleOf,
+  unknown,
   type CodecContext,
 } from "../../src/index.ts";
 
@@ -21,22 +26,15 @@ function flagCreatedAt(value: { readonly createdAt: string } | null, ctx: CodecC
 }
 
 describe("跨层组合的结构契约", () => {
-  test("模型 check 的声明字段路径在解码侧翻译为外部键名", () => {
+  test("Model.check 沿嵌套模型、数组、元组、字典与多态联合递归翻译完整外部路径，且不跨非模型 pipe 泄漏", () => {
     expect(Stamped.check(flagCreatedAt).safeParse({ created_at: "x" })).toMatchObject({
       ok: false,
       issues: [{ path: ["created_at"], code: "stamp.flagged" }],
     });
-  });
-
-  // 路径映射从描述符推导：or / refined / lazy / pipe 包装层统一穿透到模型
-  test("经 nullable 包装的模型 check 同样翻译为外部键名", () => {
     expect(Stamped.nullable().check(flagCreatedAt).safeParse({ created_at: "x" })).toMatchObject({
       ok: false,
       issues: [{ path: ["created_at"], code: "stamp.flagged" }],
     });
-  });
-
-  test("经 Codec.lazy 引用的模型 check 同样翻译为外部键名", () => {
     expect(
       Codec.lazy(() => Stamped)
         .check(flagCreatedAt)
@@ -45,9 +43,160 @@ describe("跨层组合的结构契约", () => {
       ok: false,
       issues: [{ path: ["created_at"], code: "stamp.flagged" }],
     });
+
+    // 多层嵌套：Model -> arrayOf -> Model.union（分支同名字段映射到不同外部别名）
+    const CardPay = Model.define({
+      fields: {
+        method: literal("card").alias("pay_method"),
+        accountNo: string().alias("card_number"),
+      },
+    });
+    const BankPay = Model.define({
+      fields: {
+        method: literal("bank").alias("pay_method"),
+        accountNo: string().alias("bank_iban"),
+      },
+    });
+    const Payment = Model.union("method", [CardPay, BankPay]);
+
+    const Order = Model.define({
+      alias: Alias.snakeCase,
+      fields: {
+        linePayments: arrayOf(Payment),
+        pair: tupleOf(Stamped, int()),
+        byRegion: recordOf(Stamped),
+      },
+    }).check((order, ctx) => {
+      if (order.linePayments[0]?.accountNo === "bad") {
+        ctx.issue({
+          code: "order.bad_payment",
+          message: "Bad payment account",
+          path: ["linePayments", 0, "accountNo"],
+        });
+      }
+      if (order.pair[0].createdAt === "bad") {
+        ctx.issue({
+          code: "order.bad_pair",
+          message: "Bad pair timestamp",
+          path: ["pair", 0, "createdAt"],
+        });
+      }
+      if (order.byRegion.cn?.createdAt === "bad") {
+        ctx.issue({
+          code: "order.bad_region",
+          message: "Bad region timestamp",
+          path: ["byRegion", "cn", "createdAt"],
+        });
+      }
+    });
+
+    const decodeFailure = Order.safeDecode({
+      line_payments: [{ pay_method: "bank", bank_iban: "bad" }],
+      pair: [{ created_at: "bad" }, 1],
+      by_region: { cn: { created_at: "bad" } },
+    });
+    expect(decodeFailure).toMatchObject({
+      ok: false,
+      issues: [
+        { path: ["line_payments", 0, "bank_iban"], code: "order.bad_payment" },
+        { path: ["pair", 0, "created_at"], code: "order.bad_pair" },
+        { path: ["by_region", "cn", "created_at"], code: "order.bad_region" },
+      ],
+    });
+
+    // 自定义跨形态转换器置于 Model 下游时，不再把上游 DTO 别名错误泄漏到下游业务输出
+    const Envelope = Model.define({
+      fields: { payload: string().alias("raw_payload") },
+    });
+    const Unwrap = Codec.define<{ readonly payload: string }, { readonly payload: string }>({
+      decode: (env) => ({ payload: (env as { readonly payload: string }).payload }),
+      encode: (dict) => ({ payload: (dict as { readonly payload: string }).payload }),
+    });
+    const CheckedUnwrap = Envelope.pipe(Unwrap).check((dict, ctx) => {
+      if (dict.payload === "flag") {
+        ctx.issue({ code: "dict.flagged", message: "flagged", path: ["payload"] });
+      }
+    });
+    expect(CheckedUnwrap.safeDecode({ raw_payload: "flag" })).toMatchObject({
+      ok: false,
+      issues: [{ path: ["payload"], code: "dict.flagged" }],
+    });
+
+    // 容器包裹的跨形态不透明转换同样隔离上游 DTO 别名，而模型联合经透明 pipe 下游仍精确翻译分支别名
+    const ArrayWrappedUnwrap = arrayOf(Envelope)
+      .pipe(arrayOf(Unwrap))
+      .check((items, ctx) => {
+        if (items[0]?.payload === "flag") {
+          ctx.issue({ code: "dict.flagged", message: "flagged", path: [0, "payload"] });
+        }
+      });
+    expect(ArrayWrappedUnwrap.safeDecode([{ raw_payload: "flag" }])).toMatchObject({
+      ok: false,
+      issues: [{ path: [0, "payload"], code: "dict.flagged" }],
+    });
+
+    const DownstreamPayment = Model.union("method", [
+      Model.define({ fields: { method: literal("card"), accountNo: string() } }),
+      Model.define({ fields: { method: literal("bank"), accountNo: string() } }),
+    ]);
+    const PipedPayment = Payment.pipe(DownstreamPayment).check((pay, ctx) => {
+      if (pay.accountNo === "bad") {
+        ctx.issue({ code: "pay.bad", message: "bad", path: ["accountNo"] });
+      }
+    });
+    expect(PipedPayment.safeDecode({ pay_method: "card", card_number: "bad" })).toMatchObject({
+      ok: false,
+      issues: [{ path: ["card_number"], code: "pay.bad" }],
+    });
+
+    // 约束基类追加改变值域的 normalize 时双端复验基类，pipe 串联同类型规范化与下游约束守住闭合律
+    const TrimmedMin3 = string()
+      .minLength(3)
+      .normalize((s) => s.trim());
+    expect(TrimmedMin3.safeDecode("   ")).toMatchObject({
+      ok: false,
+      issues: [{ code: "string.min_length" }],
+    });
+    expect(
+      Model.define({ fields: { code: TrimmedMin3.default("   ") } }).safeDecode({}),
+    ).toMatchObject({
+      ok: false,
+      issues: [{ path: ["code"], code: "string.min_length" }],
+    });
+
+    const PipedTrimMin5 = string().trim().pipe(string().minLength(5));
+    expect(PipedTrimMin5.safeEncode("  hi  ")).toMatchObject({
+      ok: false,
+      issues: [{ code: "string.min_length" }],
+    });
+
+    const BoundedPipe = int().min(10).pipe(int().max(20));
+    expect(Model.define({ fields: { n: BoundedPipe.default(5) } }).safeDecode({})).toMatchObject({
+      ok: false,
+      issues: [{ path: ["n"], code: "integer.min" }],
+    });
+
+    // unknown().default(...) 在编码 { meta: undefined } 时一步收敛至默认值，满足一步编码规范化律
+    const UnknownDefaultModel = Model.define({
+      fields: { meta: unknown().default("auto") },
+    });
+    expect(UnknownDefaultModel.decode({})).toStrictEqual({ meta: "auto" });
+    expect(UnknownDefaultModel.encode({ meta: undefined })).toStrictEqual({ meta: "auto" });
+
+    // IssueParams 拒绝循环引用与可变内建对象，Codec.extendStandard 叠加合并多份扩展
+    const cyc: Record<string, unknown> = {};
+    cyc.self = cyc;
+    expect(() => string().refine(() => false, "custom.err", "err", cyc)).toThrow(TypeError);
+    expect(() => string().refine(() => false, "custom.err", "err", { at: new Date() })).toThrow(
+      TypeError,
+    );
+
+    const extTwice = Codec.extendStandard(Codec.extendStandard(string(), { a: 1 }), { b: 2 });
+    expect(extTwice["~standard"].a).toBe(1);
+    expect(extTwice["~standard"].b).toBe(2);
   });
 
-  test("describe 在全部带自有方法的 Codec 族上保留方法集合", () => {
+  test("describe 在全部带自有方法的 Codec 族上保留方法集合，且接入上游 pipe 时不篡改外层说明", () => {
     expect(string().describe("d").trim().decode(" a ")).toBe("a");
     expect(arrayOf(int()).describe("d").nonEmpty().safeDecode([]).ok).toBe(false);
     expect(int().describe("d").positive().fromString().decode("3")).toBe(3);
@@ -71,6 +220,30 @@ describe("跨层组合的结构契约", () => {
     expect(Described.pick("createdAt").decode({ created_at: "a" })).toStrictEqual({
       createdAt: "a",
     });
+
+    // TraitCodec 接入上游 pipe 时：自身 description 保留在 second 节点，不覆盖外层或 first 节点
+    const PipedInt = int()
+      .fromString()
+      .describe("Wire int text")
+      .pipe(int().min(1).describe("Positive integer"));
+    const pipedDesc = Codec.inspect(PipedInt);
+    if (pipedDesc.kind !== "pipe") throw new Error("Expected pipe");
+    expect(pipedDesc.description).toBeUndefined();
+    expect(Codec.inspect(pipedDesc.first).description).toBe("Wire int text");
+    expect(Codec.inspect(pipedDesc.second).description).toBe("Positive integer");
+
+    // 多层串联的 TraitCodec 完整保留中间 pipe 与最内层节点的各自 description
+    const MidPipe = int()
+      .fromString()
+      .pipe(int().min(1).describe("Inner int"))
+      .describe("Middle pipe");
+    const OuterPipe = string().trim().pipe(MidPipe).max(100);
+    const outerDesc = Codec.inspect(OuterPipe);
+    if (outerDesc.kind !== "pipe") throw new Error("Expected outer pipe");
+    const midDesc = Codec.inspect(outerDesc.second);
+    if (midDesc.kind !== "pipe") throw new Error("Expected middle pipe");
+    expect(midDesc.description).toBe("Middle pipe");
+    expect(Codec.inspect(midDesc.second).description).toBe("Inner int");
   });
 
   test("describe 与 fromString 换序等价，外层说明完整保留", () => {
@@ -86,7 +259,7 @@ describe("跨层组合的结构契约", () => {
     expect(Codec.inspect(boolean().describe("wire").fromString()).description).toBe("wire");
   });
 
-  test("Codec.extendStandard 派生同构实例挂载 Standard Schema 扩展，扩展只属于该实例", () => {
+  test("Codec.extendStandard 挂载扩展后，任何后续派生（含幂等 strict 与 brand）均统一剥离扩展", () => {
     const converter = Object.freeze({ input: () => ({}), output: () => ({}) });
     const Base = Stamped.strict();
     const Extended = Codec.extendStandard(Base, { jsonSchema: converter });
@@ -100,20 +273,23 @@ describe("跨层组合的结构契约", () => {
       createdAt: "b",
     });
 
-    // 在扩展实例上继续派生的新定义不继承扩展
+    // 任何派生操作均剥离实例专属的 ~standard 扩展
     expect("jsonSchema" in Extended.describe("next")["~standard"]).toBe(false);
-    expect("jsonSchema" in Extended.strict()["~standard"]).toBe(true);
+    expect("jsonSchema" in Extended.strict()["~standard"]).toBe(false);
+    expect("jsonSchema" in Extended.brand<"StampedId">()["~standard"]).toBe(false);
     const ExtendedInt = Codec.extendStandard(int(), { jsonSchema: converter });
     expect("jsonSchema" in ExtendedInt.min(1)["~standard"]).toBe(false);
+    expect("jsonSchema" in ExtendedInt.brand<"Count">()["~standard"]).toBe(false);
     expect(ExtendedInt.fromString().decode("3")).toBe(3);
 
     expect(() => Codec.extendStandard(Base, { validate: () => ({}) })).toThrow(RangeError);
+    expect(() => Codec.extendStandard(Base, new Date() as never)).toThrow(TypeError);
     expect(() =>
       Codec.extendStandard({ decode: String, encode: String } as never, { jsonSchema: converter }),
     ).toThrow(TypeError);
   });
 
-  test("Codec.define 的 ctx.run 按方向分型、支持多错收集与反转方向，并守卫 Failed 契约", () => {
+  test("Codec.define 的 ctx.run 按方向分型、支持多错收集并严格守卫 Failed 契约", () => {
     const PortText = int().min(1).max(65535).fromString();
     const HostPort = Codec.define({
       decode(input, ctx) {
@@ -139,7 +315,6 @@ describe("跨层组合的结构契约", () => {
         const port = ctx.run(PortText, candidate.port, "port");
         if (ctx.failed(host)) return host;
         if (ctx.failed(port)) return port;
-        // encode 侧 ctx.run(PortText, ...) 静态推导为 string | Failed，经 failed 收窄后为 string
         const portText: string = port;
         return `${host}:${portText}`;
       },
@@ -149,7 +324,6 @@ describe("跨层组合的结构契约", () => {
     expect(endpoint).toStrictEqual({ host: "api.modvia.dev", port: 443 });
     expect(HostPort.encode(endpoint)).toBe("api.modvia.dev:443");
 
-    // 多个子 Codec 同时失败时收集全部问题与相对路径
     expect(HostPort.safeDecode(" :0")).toMatchObject({
       ok: false,
       issues: [
@@ -165,33 +339,7 @@ describe("跨层组合的结构契约", () => {
       ],
     });
 
-    // Codec.invert 后子 Codec 依然沿 handler 自身一侧运行
-    const Inverted = Codec.invert(HostPort);
-    expect(Inverted.decode({ host: "local", port: 8080 })).toBe("local:8080");
-    expect(Inverted.encode("local:8080")).toStrictEqual({ host: "local", port: 8080 });
-
-    // 外部 CodecLike 经 ctx.run 调用时，其 ValidationError 转为相对路径问题
-    const foreignChild = {
-      decode: (value: unknown) => int().parse(value),
-      encode: (value: unknown) => int().dump(value),
-    };
-    const WrapForeign = Codec.define({
-      decode(input, ctx) {
-        const value = ctx.run(foreignChild, input, "inner");
-        if (ctx.failed(value)) return value;
-        return value;
-      },
-      encode: (input, ctx) => {
-        const value = ctx.run(foreignChild, input, "inner");
-        return ctx.failed(value) ? value : value;
-      },
-    });
-    expect(WrapForeign.safeParse("bad")).toMatchObject({
-      ok: false,
-      issues: [{ path: ["inner"], code: "type.integer" }],
-    });
-
-    // 传入 Field 给 ctx.run 立即抛 TypeError
+    // 传入 Field 或裸对象给 ctx.run 立即抛 TypeError
     const BadChild = Codec.define({
       decode(input, ctx) {
         return ctx.run(string().optional() as never, input);
@@ -200,7 +348,15 @@ describe("跨层组合的结构契约", () => {
     });
     expect(() => BadChild.safeParse("x")).toThrow(TypeError);
 
-    // 缓存 Failed 并在无问题的运行中返回会触发 TypeError，守住「失败 ⇒ 至少一条问题」
+    const FakeChild = Codec.define({
+      decode(input, ctx) {
+        return ctx.run({ decode: String, encode: String } as never, input);
+      },
+      encode: (input) => input,
+    });
+    expect(() => FakeChild.safeParse("x")).toThrow(TypeError);
+
+    // 缓存历史 Failed 并在无问题的运行中伪造返回会触发 TypeError，守住「失败 ⇒ 至少一条问题」
     let cachedFailed: unknown;
     const ForgedReturn = Codec.define({
       decode(input, ctx) {
@@ -215,7 +371,6 @@ describe("跨层组合的结构契约", () => {
     expect(ForgedReturn.safeParse("capture").ok).toBe(false);
     expect(() => ForgedReturn.safeParse("forge")).toThrow(TypeError);
 
-    // 回调结束后再调用 ctx.run 立即抛 Error，且原型冻结不可篡改 state 或覆盖方法
     let leakedCtx: { run(child: typeof PortText, input: unknown): unknown } | undefined;
     const CaptureRun = Codec.define({
       decode(input, ctx) {
@@ -233,44 +388,9 @@ describe("跨层组合的结构契约", () => {
     });
     expect(CaptureRun.parse("ok")).toBe("ok");
     expect(() => leakedCtx?.run(PortText, "80")).toThrow(Error);
-
-    // context.issue 返回 Failed，可直接作为零抛错失败返回值，同时类型推导自动剥离 Failed
-    const PositiveOdd = Codec.define({
-      decode(input, ctx) {
-        if (typeof input !== "number" || !Number.isSafeInteger(input)) {
-          return ctx.issue({ code: "type.integer", message: "Expected a safe integer" });
-        }
-        if (input <= 0 || input % 2 === 0) {
-          const marker = ctx.issue({
-            code: "custom.positive_odd",
-            message: "Expected positive odd",
-          });
-          expect(ctx.failed(marker)).toBe(true);
-          return marker;
-        }
-        return input;
-      },
-      encode(input, ctx) {
-        if (
-          typeof input !== "number" ||
-          !Number.isSafeInteger(input) ||
-          input <= 0 ||
-          input % 2 === 0
-        ) {
-          return ctx.issue({ code: "custom.positive_odd", message: "Expected positive odd" });
-        }
-        return input;
-      },
-    });
-    const oddValue: number = PositiveOdd.decode(3);
-    expect(oddValue).toBe(3);
-    expect(PositiveOdd.safeDecode(4)).toMatchObject({
-      ok: false,
-      issues: [{ path: [], code: "custom.positive_odd", message: "Expected positive odd" }],
-    });
   });
 
-  test("执行方法可解构独立调用，构建方法基于原型并要求有效 this，精化后不再视为静态字面量", () => {
+  test("执行方法可解构独立调用，构建方法基于原型并严格要求有效接收者 this", () => {
     const Port = int().fromString();
     const { parse, safeParse, encode, dump } = Port;
     expect(["80", "443"].map(parse)).toStrictEqual([80, 443]);
@@ -278,19 +398,21 @@ describe("跨层组合的结构契约", () => {
     expect([80, 443].map(encode)).toStrictEqual(["80", "443"]);
     expect(dump(80)).toBe("80");
 
-    // 构建方法位于原型而非自有属性，且不可脱绑调用
     const baseInt = int();
     expect(Object.hasOwn(baseInt, "min")).toBe(false);
     expect(Object.hasOwn(baseInt, "fromString")).toBe(false);
     const detachedMin = baseInt.min;
     // @ts-expect-error 构建方法要求以标准 Codec 作为 this，不可脱绑直接调用
     expect(() => detachedMin(1)).toThrow(TypeError);
-    // 即使盗取根原型的 fromString 强行绑定到已接上游的实例，运行时也拒绝
+    // oxlint-disable-next-line typescript/unbound-method -- 验证脱绑调用被编译期与运行期同时拦截
+    const detachedOptional = baseInt.optional;
+    // @ts-expect-error Codec.optional 同样要求有效 this
+    expect(() => detachedOptional()).toThrow(TypeError);
+
     const pipedInt = string().trim().pipe(int().fromString());
     const rootFromString = Reflect.get(baseInt, "fromString") as () => unknown;
     expect(() => Reflect.apply(rootFromString, pipedInt, [])).toThrow(TypeError);
 
-    // 经过 refine 的字面量不再作为静态判别标签用于 Model.union
     const RefinedBranch = Model.define({
       fields: {
         kind: string()

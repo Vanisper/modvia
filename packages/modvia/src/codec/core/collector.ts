@@ -1,4 +1,4 @@
-import { isPlainObject } from "../../shared/object.ts";
+import { freezeAcyclicPlainData, isPlainObject } from "../../shared/object.ts";
 import type { IssueCode, IssueParams, PathSegment, ValidationIssue } from "./types.ts";
 
 /** 内部失败哨兵：模块私有、不可被外部伪造 */
@@ -8,7 +8,7 @@ export type Invalid = typeof INVALID;
 const EMPTY_PATH: readonly PathSegment[] = Object.freeze([]);
 const FROZEN_PARAMS = new WeakSet<IssueParams>();
 
-/** 防御性浅拷贝并冻结问题参数（数组值同步冻结），防止外部修改污染或暴露可变引用 */
+/** 防御性深拷贝并冻结问题参数（仅允许无环原始值、数组与纯对象，安全定义 ["__proto__"] 并拒绝可变内建对象） */
 export function freezeIssueParams(params: IssueParams | undefined): IssueParams | undefined {
   if (params === undefined) return undefined;
   if (typeof params === "object" && params !== null && FROZEN_PARAMS.has(params)) {
@@ -17,11 +17,7 @@ export function freezeIssueParams(params: IssueParams | undefined): IssueParams 
   if (!isPlainObject(params)) {
     throw new TypeError("Issue params must be a plain object");
   }
-  const copy: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(params)) {
-    copy[key] = Array.isArray(value) ? Object.freeze([...value]) : value;
-  }
-  const frozen = Object.freeze(copy);
+  const frozen = freezeAcyclicPlainData(params);
   FROZEN_PARAMS.add(frozen);
   return frozen;
 }
@@ -91,7 +87,7 @@ export class IssueCollector {
     return INVALID;
   }
 
-  /** 以当前路径为前缀吸收一组嵌套问题（如外部 CodecLike 抛出的 ValidationError） */
+  /** 以当前路径为前缀吸收一组非空嵌套问题（如回调内显式抛出的 ValidationError） */
   addRelativeIssues(nestedIssues: readonly ValidationIssue[]): Invalid {
     for (const issue of nestedIssues) {
       this.addAt(issue.path, issue.code, issue.message, issue.params);

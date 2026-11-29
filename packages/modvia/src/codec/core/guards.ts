@@ -1,10 +1,10 @@
-import { isPlainObject } from "../../shared/object.ts";
 import { isPrimitiveLiteral } from "../../shared/value.ts";
-import { isFieldLike } from "./field.ts";
-import type { CodecLike, FieldLiteral } from "./types.ts";
+import { isFieldInstance } from "./field.ts";
+import { isRegisteredCodec } from "./internals.ts";
+import type { LiteralValue, StandardCodec } from "./types.ts";
 
 /**
- * 定义期参数守卫：统一遵循「JS 类型不符抛 TypeError，类型正确但取值非法或冲突抛 RangeError」
+ * 定义期参数守卫：统一遵循「JS 类型不符抛 TypeError，类型正确但取值非法或为空冲突抛 RangeError」
  */
 
 export function assertDescription(description: unknown): asserts description is string {
@@ -21,11 +21,20 @@ export function assertSource(source: unknown): asserts source is string {
 
 export function assertLiterals(
   values: readonly unknown[],
-): asserts values is readonly FieldLiteral[] {
-  if (values.length === 0 || !values.every(isPrimitiveLiteral)) {
-    throw new TypeError(
-      "or requires at least one string, number, boolean, null, or undefined literal",
-    );
+  caller = "or",
+): asserts values is readonly LiteralValue[] {
+  if (values.length === 0) {
+    throw new RangeError(`${caller} requires at least one literal value`);
+  }
+  for (const value of values) {
+    if (typeof value === "number" && !Number.isFinite(value)) {
+      throw new RangeError(`${caller} requires finite numbers (NaN and Infinity are not allowed)`);
+    }
+    if (!isPrimitiveLiteral(value)) {
+      throw new TypeError(
+        `${caller} only accepts string, finite number, boolean, or null literals`,
+      );
+    }
   }
 }
 
@@ -38,31 +47,17 @@ export function assertFunction(
   }
 }
 
-export function assertPlainObject(
-  value: unknown,
-  message: string,
-): asserts value is Record<string, unknown> {
-  if (!isPlainObject(value)) {
-    throw new TypeError(message);
-  }
-}
-
-/** 值级容器与组合子只接受值级 Codec，拒绝携带键绑定元数据的 Field */
+/** 值级容器与组合子只接受标准值级 Codec，拒绝携带键绑定元数据的 Field 与裸对象 */
 export function assertValueCodec(
   codec: unknown,
   caller: string,
-): asserts codec is CodecLike<unknown, unknown> {
-  if (isFieldLike(codec)) {
+): asserts codec is StandardCodec<unknown, unknown> {
+  if (isFieldInstance(codec)) {
     throw new TypeError(
       `${caller} accepts a value Codec, not a Field with .alias() or .optional(); apply field modifiers on the outer container or pass field.codec`,
     );
   }
-  if (
-    typeof codec !== "object" ||
-    codec === null ||
-    typeof (codec as Partial<CodecLike<unknown, unknown>>).decode !== "function" ||
-    typeof (codec as Partial<CodecLike<unknown, unknown>>).encode !== "function"
-  ) {
-    throw new TypeError(`${caller} requires a valid Codec`);
+  if (!isRegisteredCodec(codec)) {
+    throw new TypeError(`${caller} requires a standard Modvia Codec instance`);
   }
 }

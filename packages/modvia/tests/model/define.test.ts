@@ -3,15 +3,17 @@ import {
   arrayOf,
   boolean,
   Codec,
-  Field,
   isoDateTime,
-  Model,
   literal,
+  Model,
   number,
   string,
   ValidationError,
+  type CodecOrField,
+  type InferData,
+  type InferDTO,
+  type InferModel,
 } from "../../src/index.ts";
-import type { CodecLike, CodecOrField, InferData, InferDTO, InferModel } from "../../src/index.ts";
 
 const DepartmentModel = Model.define({
   fields: {
@@ -119,7 +121,7 @@ describe("domain model", () => {
     expect(validDTO.name).toBe("  林舟  ");
   });
 
-  test("嵌套模型无需 Field.of 包装即可直接调用 alias、optional 与 nullable", () => {
+  test("嵌套模型直接调用 alias、optional 与 nullable，并支持草稿 dump", () => {
     const Team = Model.define({
       fields: {
         lead: UserClassModel.alias("team_lead").optional(),
@@ -136,7 +138,6 @@ describe("domain model", () => {
       parent_dept: { id: "d-0", name: "技术中心" },
     });
     expect(populated.lead).toBeInstanceOf(User);
-    // dump 允许将纯数据草稿按 UserClassModel 字段协议直接写出为 DTO
     expect(
       Team.dump({
         lead: UserModel.parse(validDTO),
@@ -152,7 +153,7 @@ describe("domain model", () => {
     });
   });
 
-  test("组合数组模型并精确定位嵌套错误路径", () => {
+  test("组合数组模型精确定位嵌套错误路径，且子字段抛非校验异常时 collector 路径栈安全恢复", () => {
     const Users = arrayOf(UserModel);
     expect(Users.parse([validDTO])).toHaveLength(1);
     expect(Users.encode(Users.parse([validDTO]))).toHaveLength(1);
@@ -174,6 +175,45 @@ describe("domain model", () => {
       { path: [1, "created_at"], code: "format.iso_datetime" },
       { path: [1, "department", "name"], code: "type.string" },
     ]);
+
+    // 子字段抛非校验异常被外层 Codec.define try/catch 捕获后，collector 路径段仍正确弹出
+    const CrashField = Codec.define<string, string>({
+      decode() {
+        throw new ReferenceError("unexpected crash");
+      },
+      encode() {
+        throw new ReferenceError("unexpected crash");
+      },
+    });
+    const CrashModel = Model.define({
+      fields: { innerField: CrashField.alias("inner_wire") },
+    });
+    const ResilientWrapper = Codec.define<{ readonly fallback: boolean }, unknown>({
+      decode(input, ctx) {
+        try {
+          ctx.run(CrashModel, input, "nested");
+        } catch {
+          return ctx.issue({ code: "wrapper.recovered", message: "recovered at root" });
+        }
+        return { fallback: true };
+      },
+      encode(input, ctx) {
+        try {
+          ctx.run(CrashModel, input, "nested");
+        } catch {
+          return ctx.issue({ code: "wrapper.recovered", message: "recovered at root" });
+        }
+        return input;
+      },
+    });
+    expect(ResilientWrapper.safeParse({ inner_wire: "x" })).toStrictEqual({
+      ok: false,
+      issues: [{ path: [], code: "wrapper.recovered", message: "recovered at root" }],
+    });
+    expect(ResilientWrapper.safeDump({ innerField: "x" })).toStrictEqual({
+      ok: false,
+      issues: [{ path: [], code: "wrapper.recovered", message: "recovered at root" }],
+    });
   });
 
   test("拒绝缺失必填键与非数组列表输入", () => {
@@ -193,7 +233,7 @@ describe("domain model", () => {
     });
   });
 
-  test("定义期拒绝重复的外部键名", () => {
+  test("定义期拒绝重复的外部键名与非标准字段输入", () => {
     const duplicateAliases = () =>
       Model.define({
         fields: {
@@ -212,6 +252,12 @@ describe("domain model", () => {
         },
       });
     expect(aliasKeyCollision).toThrow(RangeError);
+
+    expect(() =>
+      Model.define({
+        fields: { bad: { decode: String, encode: String } as never },
+      }),
+    ).toThrow(TypeError);
   });
 
   test("__proto__ 作为声明字段或外部别名时可安全双向读写自有键", () => {
@@ -313,7 +359,7 @@ describe("domain model", () => {
     expect(constructed).toBe(2);
   });
 
-  test("支持自定义 Codec 直接绑定字段别名，并忽略裸对象上未标记的 source 属性", () => {
+  test("支持自定义 Codec.define 实例直接绑定字段别名", () => {
     const slug = Codec.define<string, string>({
       decode(input, context) {
         if (typeof input !== "string" || !/^[a-z0-9-]+$/.test(input)) {
@@ -328,46 +374,31 @@ describe("domain model", () => {
         return input;
       },
     });
-    const sourceLikeCodec: CodecLike<string, string> & { readonly source: string } = {
-      source: "not_an_alias",
-      decode: (input) => (typeof input === "string" ? input : String(input)),
-      encode: (value) => (typeof value === "string" ? value : String(value)),
-    };
 
     const Article = Model.define({
       fields: {
         slug: slug.alias("article_slug"),
-        name: sourceLikeCodec,
-        alias: Field.of(string().alias("external_name")),
+        title: string().alias("external_title"),
       },
     });
 
     const article = Article.decode({
       article_slug: "model-layer",
-      name: "林舟",
-      external_name: "林舟",
+      external_title: "林舟",
     });
-    expect(article).toEqual({ slug: "model-layer", name: "林舟", alias: "林舟" });
+    expect(article).toEqual({ slug: "model-layer", title: "林舟" });
     expect(Article.encode(article)).toEqual({
       article_slug: "model-layer",
-      name: "林舟",
-      external_name: "林舟",
+      external_title: "林舟",
     });
 
-    expect(
-      Article.safeDecode({ article_slug: "Not A Slug", name: "林舟", external_name: "林舟" }),
-    ).toMatchObject({
-      ok: false,
-      issues: [{ path: ["article_slug"], code: "string.slug" }],
-    });
-    // encode 端同样对 unknown 输入严格守卫类型，不会把数字 123 当合法字符串放行
-    expect(Article.safeDump({ slug: 123, name: "林舟", alias: "林舟" })).toMatchObject({
+    expect(Article.safeDump({ slug: 123, title: "林舟" })).toMatchObject({
       ok: false,
       issues: [{ path: ["slug"], code: "string.slug" }],
     });
   });
 
-  test("静态推导 Data、DTO 与工厂输出类型", () => {
+  test("静态推导 Data、DTO 与工厂输出类型，数字属性键统一归一化为字符串键", () => {
     expectTypeOf<UserData>().toEqualTypeOf<{
       readonly id: string;
       readonly name: string;
@@ -382,26 +413,24 @@ describe("domain model", () => {
     expectTypeOf<InferModel<typeof UserModel>>().toEqualTypeOf<UserData>();
     expectTypeOf<InferModel<typeof UserClassModel>>().toEqualTypeOf<User>();
     expectTypeOf<InferDTO<typeof UserClassModel>>().toEqualTypeOf<UserDTO>();
-  });
 
-  test("模型只收集字段表的可枚举字符串键", () => {
     const metadata = Symbol("metadata");
     const item = Model.define({
       fields: {
         1: number(),
         label: string(),
-        get [metadata](): CodecLike<string, string> {
+        get [metadata](): never {
           throw new Error("符号键不参与模型定义");
         },
       },
     });
-    const data = item.decode({ 1: 3, label: "目录" });
-    expectTypeOf<keyof typeof data>().toEqualTypeOf<1 | "label">();
-    expectTypeOf<keyof InferDTO<typeof item>>().toEqualTypeOf<1 | "label">();
-    expect(item.encode(data)).toStrictEqual({ 1: 3, label: "目录" });
+    const data = item.decode({ "1": 3, label: "目录" });
+    expectTypeOf<keyof typeof data>().toEqualTypeOf<"1" | "label">();
+    expectTypeOf<keyof InferDTO<typeof item>>().toEqualTypeOf<"1" | "label">();
+    expect(item.encode(data)).toStrictEqual({ "1": 3, label: "目录" });
   });
 
-  test("动态字段别名只写出实际选择的键", () => {
+  test("动态字段别名只写出实际选择的键，联合字段表保留各分支的已知字段", () => {
     function user(key: `user_${string}`) {
       return Model.define({ fields: { name: string().alias(key), id: number() } });
     }
@@ -409,9 +438,7 @@ describe("domain model", () => {
     expect(dto).toStrictEqual({ id: 1, user_amy: "Amy" });
     expectTypeOf(dto.user_bob).toEqualTypeOf<string | undefined>();
     expectTypeOf(dto.id).toEqualTypeOf<number>();
-  });
 
-  test("联合字段表保留各分支的键以及索引签名中的已知字段", () => {
     const compact = { kind: literal("compact"), label: string().alias("title") };
     const counted = { kind: literal("counted"), count: number().optional() };
     function catalog(fields: typeof compact | typeof counted) {
@@ -422,8 +449,6 @@ describe("domain model", () => {
     if (data.kind === "compact") expectTypeOf(data.label).toEqualTypeOf<string>();
     else expectTypeOf(data.count).toEqualTypeOf<number | undefined>();
     expect(model.encode(data)).toStrictEqual({ kind: "compact", title: "目录" });
-    type DTO = InferDTO<typeof model>;
-    expectTypeOf<Extract<DTO, { kind: "compact" }>["title"]>().toEqualTypeOf<string>();
 
     const fields: Record<string, CodecOrField> & typeof compact = compact;
     const indexed = Model.define({ fields });

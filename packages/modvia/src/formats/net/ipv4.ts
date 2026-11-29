@@ -1,6 +1,7 @@
 import { defineCodec } from "../../codec/core/define.ts";
 import { builtinIssues } from "../../codec/core/issues.ts";
-import type { Codec, CodecContext, Failed } from "../../codec/core/types.ts";
+import type { Codec } from "../../codec/core/namespace.ts";
+import type { CodecContext, Failed } from "../../codec/core/types.ts";
 import { isValidIpv4 } from "../../scalars/ip.ts";
 
 function validateIpv4(input: unknown, context: CodecContext): string | Failed {

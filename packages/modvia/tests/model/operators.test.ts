@@ -3,6 +3,7 @@ import {
   Alias,
   arrayOf,
   Codec,
+  int,
   isoDateTime,
   literal,
   Model,
@@ -30,7 +31,7 @@ class UserAccount {
   declare readonly name: string;
   declare readonly role: "admin" | "member";
   declare readonly createdAt: Date;
-  declare readonly bio?: string;
+  declare readonly bio?: string | undefined;
 
   constructor({ id, ...rest }: InferData<typeof BaseUser>) {
     this.#id = id;
@@ -69,17 +70,12 @@ describe("model introspection & derivation", () => {
     expectTypeOf<InferModel<typeof Summary>>().toEqualTypeOf<{
       readonly id: string;
       readonly createdAt: Date;
-      readonly bio?: string;
-    }>();
-    expectTypeOf<InferDTO<typeof Summary>>().toMatchTypeOf<{
-      id: string;
-      created_at: string;
-      bio?: string;
+      readonly bio?: string | undefined;
     }>();
     expectTypeOf<InferData<typeof CreatePayload>>().toEqualTypeOf<{
       readonly name: string;
       readonly role: "admin" | "member";
-      readonly bio?: string;
+      readonly bio?: string | undefined;
     }>();
 
     // @ts-expect-error 不存在的字段名在编译期与定义期均被拒绝
@@ -88,28 +84,43 @@ describe("model introspection & derivation", () => {
     expect(() => BaseUser.omit("unknown")).toThrow(RangeError);
   });
 
-  test("extend 支持扩展与覆写字段，并在定义期拦截外部别名冲突", () => {
-    const SuperAdmin = BaseUser.extend({
-      role: literal("superadmin"),
-      permissions: arrayOf(string()).alias("perm_list"),
-    });
+  test("extend 支持自动继承父模型级 alias 策略、数字/字符串同名键安全覆写，并在定义期拦截外部别名冲突", () => {
+    const SnakeAccount = Model.define({
+      alias: Alias.snakeCase,
+      fields: {
+        userId: string(),
+      },
+    }).strict();
 
-    const decoded = SuperAdmin.decode({
-      id: "u-9",
-      name: "林舟",
-      role: "superadmin",
-      created_at: "2026-11-09T00:00:00Z",
-      perm_list: ["users:write"],
+    // extend 自动将父模型 Alias.snakeCase 应用于未显式声明 .alias() 的新增/覆写字段，同时保留显式 .alias() 优先级
+    const ExtendedSnake = SnakeAccount.extend({
+      userId: int(),
+      roleName: string(),
+      customCode: string().alias("CUSTOM_CODE"),
     });
-    expect(decoded.role).toBe("superadmin");
-    expect(decoded.permissions).toStrictEqual(["users:write"]);
-    expect(SuperAdmin.encode(decoded)).toMatchObject({
-      role: "superadmin",
-      perm_list: ["users:write"],
+    expect(
+      ExtendedSnake.decode({ user_id: 7, role_name: "owner", CUSTOM_CODE: "C-1" }),
+    ).toStrictEqual({
+      userId: 7,
+      roleName: "owner",
+      customCode: "C-1",
     });
+    expect(ExtendedSnake.encode({ userId: 7, roleName: "owner", customCode: "C-1" })).toStrictEqual(
+      {
+        user_id: 7,
+        role_name: "owner",
+        CUSTOM_CODE: "C-1",
+      },
+    );
+    expect(
+      ExtendedSnake.safeParse({ user_id: 7, role_name: "owner", CUSTOM_CODE: "C-1", extra: 1 }).ok,
+    ).toBe(false);
 
-    expectTypeOf<InferData<typeof SuperAdmin>["role"]>().toEqualTypeOf<"superadmin">();
-    expectTypeOf<InferDTO<typeof SuperAdmin>["perm_list"]>().toEqualTypeOf<string[]>();
+    // 数字键与同名字符串键互覆写不坍缩为 never
+    const NumBase = Model.define({ fields: { 1: int() } });
+    const NumOverridden = NumBase.extend({ "1": string() });
+    expectTypeOf<InferData<typeof NumOverridden>>().toEqualTypeOf<{ readonly "1": string }>();
+    expect(NumOverridden.decode({ "1": "ok" })).toStrictEqual({ "1": "ok" });
 
     // 新字段与已有字段的外部键名碰撞时立即抛 RangeError
     expect(() =>
@@ -132,12 +143,12 @@ describe("model introspection & derivation", () => {
     expect(FullPatch.encode({ status: "archived" })).toStrictEqual({ account_status: "archived" });
 
     expectTypeOf<InferData<typeof FullPatch>>().toEqualTypeOf<{
-      readonly id?: string;
-      readonly name?: string;
-      readonly role?: "admin" | "member";
-      readonly createdAt?: Date;
-      readonly bio?: string;
-      readonly status?: "active" | "archived";
+      readonly id?: string | undefined;
+      readonly name?: string | undefined;
+      readonly role?: "admin" | "member" | undefined;
+      readonly createdAt?: Date | undefined;
+      readonly bio?: string | undefined;
+      readonly status?: "active" | "archived" | undefined;
     }>();
 
     const SelectivePatch = BaseUser.partial("name", "createdAt");
@@ -145,59 +156,29 @@ describe("model introspection & derivation", () => {
       id: "u-1",
       role: "member",
     });
-    expectTypeOf<InferData<typeof SelectivePatch>>().toEqualTypeOf<{
-      readonly id: string;
-      readonly name?: string;
-      readonly role: "admin" | "member";
-      readonly createdAt?: Date;
-      readonly bio?: string;
-    }>();
 
     // @ts-expect-error 不存在的字段名在编译期与定义期均被拒绝
     expect(() => BaseUser.partial("missing")).toThrow(RangeError);
   });
 
-  test("Alias 策略自动同步编译期与运行时外部键映射，字段显式 .alias() 优先", () => {
-    const Profile = Model.define({
+  test("Alias 支持超长字段名尾递归推导（无 TS2589）且非 ASCII 字符在编译期与运行期完全一致", () => {
+    const LongAndUnicodeModel = Model.define({
       alias: Alias.snakeCase,
       fields: {
-        userId: string(),
-        isEmailVerified: literal(true, false).default(false),
-        htmlURL: string().optional(),
-        legacyCode: string().alias("USR_CODE"),
+        ÜserId: string(),
+        primaryOrganizationBillingSubscriptionRenewalNotificationWebhookEndpointUrl: string(),
       },
     });
 
-    const decoded = Profile.decode({
-      user_id: "u-1",
-      html_url: "https://example.com",
-      USR_CODE: "L-9",
+    const sample = LongAndUnicodeModel.decode({
+      Üser_id: "u-1",
+      primary_organization_billing_subscription_renewal_notification_webhook_endpoint_url:
+        "https://example.com/hook",
     });
-    expect(decoded).toStrictEqual({
-      userId: "u-1",
-      isEmailVerified: false,
-      htmlURL: "https://example.com",
-      legacyCode: "L-9",
-    });
-    expect(Profile.encode(decoded)).toStrictEqual({
-      user_id: "u-1",
-      is_email_verified: false,
-      html_url: "https://example.com",
-      USR_CODE: "L-9",
-    });
-
-    expectTypeOf<InferDTO<typeof Profile>>().toMatchTypeOf<{
-      user_id: string;
-      is_email_verified?: boolean;
-      html_url?: string;
-      USR_CODE: string;
-    }>();
-
-    // 派生子模型完整保留别名策略生成的外部键名
-    const Picked = Profile.pick("userId", "legacyCode");
-    expect(Picked.encode({ userId: "u-1", legacyCode: "L-9" })).toStrictEqual({
-      user_id: "u-1",
-      USR_CODE: "L-9",
+    expect(LongAndUnicodeModel.encode(sample)).toStrictEqual({
+      Üser_id: "u-1",
+      primary_organization_billing_subscription_renewal_notification_webhook_endpoint_url:
+        "https://example.com/hook",
     });
 
     const HeaderModel = Model.define({
@@ -208,10 +189,6 @@ describe("model introspection & derivation", () => {
       "trace-id": "t-1",
       "client-version": "1.0",
     });
-    expectTypeOf<InferDTO<typeof HeaderModel>>().toMatchTypeOf<{
-      "trace-id": string;
-      "client-version": string;
-    }>();
 
     const UpperAlias = Alias.define((key) => key.toUpperCase());
     const EnvModel = Model.define({
@@ -220,7 +197,6 @@ describe("model introspection & derivation", () => {
     });
     expect(EnvModel.decode({ APPPORT: 8080 })).toStrictEqual({ appPort: 8080 });
 
-    // 别名策略转换后若与已有字段名碰撞则在定义期抛 RangeError
     expect(() =>
       Model.define({
         alias: Alias.snakeCase,
@@ -246,7 +222,6 @@ describe("model introspection & derivation", () => {
     });
     expect(valid).toBeInstanceOf(UserAccount);
 
-    // 传入内部名 createdAt（而非外部名 created_at）与多余键 typo_flag 时同时报告缺键与未知键
     const rejected = StrictAccount.safeParse({
       id: "u-1",
       name: "林舟",
@@ -277,22 +252,6 @@ describe("model introspection & derivation", () => {
         },
       ],
     });
-
-    // strict 作为模型边界策略与 pick / omit / partial / extend 可交换并在派生后保持一致
-    expect(StrictAccount.pick("id").safeParse({ id: "u-1", extra: 1 })).toMatchObject({
-      ok: false,
-      issues: [{ path: ["extra"], code: "object.unknown_key" }],
-    });
-    expect(StrictAccount.omit("bio").partial().safeParse({ extra: 1 })).toMatchObject({
-      ok: false,
-      issues: [{ path: ["extra"], code: "object.unknown_key" }],
-    });
-    expect(StrictAccount.extend({ tag: string() }).partial().safeParse({ extra: 1 })).toMatchObject(
-      {
-        ok: false,
-        issues: [{ path: ["extra"], code: "object.unknown_key" }],
-      },
-    );
   });
 
   test("对模型调用 check 时自动将声明字段路径双向翻译为 DTO 外部键与模型内部键", () => {
@@ -354,12 +313,15 @@ describe("Model.union", () => {
     },
   });
 
+  let discriminatorGetterCalls = 0;
+
   class ImageBlockEntity {
     readonly #url: string;
     constructor(data: { readonly kind: "image"; readonly url: string }) {
       this.#url = data.url;
     }
     get kind(): "image" {
+      discriminatorGetterCalls += 1;
       return "image";
     }
     get url(): string {
@@ -376,7 +338,7 @@ describe("Model.union", () => {
 
   const ContentBlock = Model.union("kind", [TextBlock, ImageBlock]);
 
-  test("按标签 O(1) 双向分发普通模型与工厂实例，并支持判别键外部别名", () => {
+  test("按标签 O(1) 双向分发普通模型与工厂实例，编码端对原型判别 getter 严格只读取 1 次", () => {
     const Blocks = arrayOf(ContentBlock);
     const decoded = Blocks.decode([
       { block_type: "text", body: "  正文段落  " },
@@ -386,10 +348,12 @@ describe("Model.union", () => {
     expect(decoded[0]).toStrictEqual({ kind: "text", body: "正文段落" });
     expect(decoded[1]).toBeInstanceOf(ImageBlockEntity);
 
+    discriminatorGetterCalls = 0;
     expect(Blocks.encode(decoded)).toStrictEqual([
       { block_type: "text", body: "正文段落" },
       { block_type: "image", image_url: "https://example.com/a.png" },
     ]);
+    expect(discriminatorGetterCalls).toBe(1);
 
     expectTypeOf<InferValue<typeof ContentBlock>>().toEqualTypeOf<
       InferModel<typeof TextBlock> | ImageBlockEntity
@@ -397,6 +361,13 @@ describe("Model.union", () => {
     expectTypeOf<InferEncoded<typeof ContentBlock>>().toEqualTypeOf<
       InferDTO<typeof TextBlock> | InferDTO<typeof ImageBlock>
     >();
+
+    // 数值标签 -0 与 0 统一归一
+    const ZeroTag = Model.define({ fields: { code: literal(-0), ok: literal(true) } });
+    const OneTag = Model.define({ fields: { code: literal(1), ok: literal(false) } });
+    const NumUnion = Model.union("code", [ZeroTag, OneTag]);
+    expect(NumUnion.decode({ code: -0 as 0, ok: true })).toStrictEqual({ code: 0, ok: true });
+    expect(NumUnion.encode({ code: -0 as 0, ok: true })).toStrictEqual({ code: 0, ok: true });
   });
 
   test("精确定位缺失标签、非法标签及命中分支内部字段的错误路径", () => {

@@ -1,4 +1,7 @@
-import { describe, expect, expectTypeOf, test } from "vite-plus/test";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import * as modviaEntry from "modvia";
 import {
   Alias,
@@ -12,7 +15,10 @@ import {
   literal,
   Model,
   number,
+  recordOf,
   string,
+  tupleOf,
+  unknown,
   ValidationError,
   type InferData,
   type InferDTO,
@@ -20,8 +26,9 @@ import {
 import * as codecEntry from "modvia/codec";
 import * as formatsEntry from "modvia/formats";
 import { email, jsonOf, uuid } from "modvia/formats";
+import { describe, expect, expectTypeOf, test } from "vite-plus/test";
 
-// 通过包出口消费打包产物（modvia → dist/index.js，modvia/codec → dist/codec.js），
+// 通过包出口消费打包产物（modvia → dist/index.js，modvia/codec → dist/codec.js，modvia/formats → dist/formats.js），
 // 必须在工作区构建之后运行（vp run ready 已按 构建 → 检查 → 测试 排序）。
 
 const Department = Model.define({
@@ -74,18 +81,18 @@ const dtoList = [
   },
 ];
 
-describe("packaged artifacts (modvia & modvia/codec)", () => {
-  test("各包入口与主体命名空间精确暴露公开运行时导出集并共享同一原语引用", () => {
-    expect(string).toBe(codecEntry.string);
-    expect(arrayOf).toBe(codecEntry.arrayOf);
-    expect(isoDateTime).toBe(codecEntry.isoDateTime);
+describe("packaged artifacts (modvia, modvia/codec & modvia/formats)", () => {
+  test("各包入口与主体命名空间精确暴露公开运行时导出集并共享同一内核引用", () => {
     expect(Codec).toBe(codecEntry.Codec);
     expect(Field).toBe(codecEntry.Field);
     expect(ValidationError).toBe(codecEntry.ValidationError);
 
-    expect(Object.keys(codecEntry).sort()).toStrictEqual([
+    expect(Object.keys(codecEntry).sort()).toStrictEqual(["Codec", "Field", "ValidationError"]);
+    expect(Object.keys(modviaEntry).sort()).toStrictEqual([
+      "Alias",
       "Codec",
       "Field",
+      "Model",
       "ValidationError",
       "arrayOf",
       "bigint",
@@ -99,9 +106,6 @@ describe("packaged artifacts (modvia & modvia/codec)", () => {
       "tupleOf",
       "unknown",
     ]);
-    expect(Object.keys(modviaEntry).sort()).toStrictEqual(
-      [...Object.keys(codecEntry), "Alias", "Model"].sort(),
-    );
     expect(Object.keys(formatsEntry).sort()).toStrictEqual([
       "email",
       "ipv4",
@@ -118,18 +122,16 @@ describe("packaged artifacts (modvia & modvia/codec)", () => {
       "define",
       "extendStandard",
       "inspect",
-      "invert",
       "lazy",
       "pipe",
       "union",
     ]);
-    expect(Object.keys(Field).sort()).toStrictEqual(["is", "of"]);
+    expect(Object.keys(Field).sort()).toStrictEqual(["is"]);
     expect(Object.keys(Model).sort()).toStrictEqual(["define", "union"]);
     expect(Object.keys(Alias).sort()).toStrictEqual(["define", "kebabCase", "snakeCase"]);
 
-    const positiveMap = codecEntry.recordOf(
-      codecEntry
-        .int()
+    const positiveMap = recordOf(
+      int()
         .refine((n) => n > 0, "number.positive", "Expected > 0")
         .brand<"PositiveInt">(),
     );
@@ -137,16 +139,15 @@ describe("packaged artifacts (modvia & modvia/codec)", () => {
     expect(positiveMap.safeDecode({ a: 0 }).ok).toBe(false);
     expect(positiveMap.safeDecode({ a: 1.5 }).ok).toBe(false);
 
-    const pair = codecEntry.tupleOf(
-      codecEntry
-        .string()
+    const pair = tupleOf(
+      string()
         .trim()
         .normalize((s) => s.toLowerCase()),
-      codecEntry.unknown(),
+      unknown(),
     );
     expect(pair.decode(["  OK ", { raw: 1 }])).toStrictEqual(["ok", { raw: 1 }]);
 
-    const nums = codecEntry.arrayOf(codecEntry.number().or("auto", null));
+    const nums = arrayOf(number().or("auto", null));
     expect(nums.safeDecode([1, "auto", null])).toStrictEqual({
       ok: true,
       value: [1, "auto", null],
@@ -216,10 +217,10 @@ describe("packaged artifacts (modvia & modvia/codec)", () => {
       fields: { dates: arrayOf(isoDateTime().nullable()).optional().alias("event_dates") },
     });
     expectTypeOf<InferData<typeof Schedule>>().toEqualTypeOf<{
-      readonly dates?: (Date | null)[];
+      readonly dates?: (Date | null)[] | undefined;
     }>();
     expectTypeOf<InferDTO<typeof Schedule>>().toEqualTypeOf<{
-      readonly event_dates?: (string | null)[];
+      event_dates?: (string | null)[] | undefined;
     }>();
 
     class Calendar {
@@ -236,6 +237,7 @@ describe("packaged artifacts (modvia & modvia/codec)", () => {
     const dto = { event_dates: ["2026-11-09T00:00:00.000Z", "+010000-01-01T00:00:00.000Z", null] };
     expect(Calendars.encode(Calendars.decode(dto))).toStrictEqual(dto);
     expect(Schedule.encode(Schedule.decode({}))).toStrictEqual({});
+    expect(Schedule.encode(Schedule.decode({ event_dates: undefined }))).toStrictEqual({});
     expect(Calendars.encode(Calendars.decode({}))).toStrictEqual({ event_dates: [] });
 
     const MemberSummary = MemberEntity.pick("id", "joinedAt");
@@ -250,7 +252,7 @@ describe("packaged artifacts (modvia & modvia/codec)", () => {
 
     const TextEvent = Model.define({ fields: { type: literal("text"), message: string() } });
     const SystemEvent = Model.define({
-      fields: { type: literal("system"), code: codecEntry.number() },
+      fields: { type: literal("system"), code: number() },
     });
     const EventCodec = Model.union("type", [TextEvent, SystemEvent]);
     expect(EventCodec.encode(EventCodec.decode({ type: "system", code: 200 }))).toStrictEqual({
@@ -261,7 +263,7 @@ describe("packaged artifacts (modvia & modvia/codec)", () => {
     const Config = Model.define({
       alias: Alias.snakeCase,
       fields: {
-        maxRetries: codecEntry.int().default(3),
+        maxRetries: int().default(3),
         serviceUrl: string(),
       },
     });
@@ -332,5 +334,159 @@ describe("packaged artifacts (modvia & modvia/codec)", () => {
       "format.iso_datetime",
       "type.object",
     ]);
+  });
+
+  test("下游开启 declaration + exactOptionalPropertyTypes 导出推断定义时不触发 TS2883 或不可移植命名", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "modvia-decl-emit-"));
+    try {
+      const nodeModulesDir = join(tempDir, "node_modules");
+      mkdirSync(nodeModulesDir, { recursive: true });
+      symlinkSync(resolve(import.meta.dirname, ".."), join(nodeModulesDir, "modvia"), "dir");
+      writeFileSync(join(tempDir, "package.json"), '{"type":"module"}', "utf8");
+      const modviaOnlyFile = join(tempDir, "modvia-only.ts");
+      const codecOnlyFile = join(tempDir, "codec-only.ts");
+      const formatsOnlyFile = join(tempDir, "formats-only.ts");
+      const subpathsFile = join(tempDir, "subpaths.ts");
+
+      writeFileSync(
+        modviaOnlyFile,
+        `import {
+  Alias,
+  arrayOf,
+  bigint,
+  boolean,
+  Codec,
+  int,
+  isoDateTime,
+  literal,
+  Model,
+  number,
+  recordOf,
+  string,
+  tupleOf,
+  unknown,
+} from "modvia";
+
+export const Trimmed = string().trim().nonEmpty();
+export const OptionalSlot = string().optional();
+export const Port = int().min(1).max(65535).fromString();
+export const Ratio = number().nonNegative().max(1);
+export const Quota = bigint().positive().fromString();
+export const Flag = boolean().fromString();
+export const Role = literal("admin", "member");
+export const AnyPayload = unknown();
+export const Timestamp = isoDateTime();
+export const UserId = string().brand<"UserId">();
+export const Tags = arrayOf(string()).nonEmpty();
+export const Pair = tupleOf(string(), int());
+export const Dict = recordOf(string(), number());
+
+export const User = Model.define({
+  alias: Alias.snakeCase,
+  fields: {
+    userId: UserId,
+    nickname: OptionalSlot,
+    retries: int().default(3),
+  },
+});
+
+export const ExtendedUser = User.extend({
+  bio: string().nullable(),
+});
+
+export const EventUnion = Model.union("kind", [
+  Model.define({ fields: { kind: literal("a"), v: string() } }),
+  Model.define({ fields: { kind: literal("b"), n: int() } }),
+]);
+
+export const Cents = Codec.define({
+  state: { min: 0 },
+  decode: (raw, ctx) => (typeof raw === "string" ? Number(raw) : ctx.fail("money.invalid", "bad")),
+  encode: (val) => String(val),
+  methods: {
+    min: (min: number) => ({ min }),
+  },
+});
+
+export const MinCents = Cents.min(100);
+`,
+        "utf8",
+      );
+
+      writeFileSync(
+        codecOnlyFile,
+        `import { Codec } from "modvia/codec";
+
+export const CustomHex = Codec.define<number, string>({
+  decode: (s, ctx) =>
+    typeof s === "string" && /^[0-9a-f]+$/i.test(s)
+      ? Number.parseInt(s, 16)
+      : ctx.fail("hex.invalid", "bad"),
+  encode: (n, ctx) => (typeof n === "number" ? n.toString(16) : ctx.fail("hex.invalid", "bad")),
+});
+export const ExtendedHex = Codec.extendStandard(CustomHex, { customMeta: true });
+`,
+        "utf8",
+      );
+
+      writeFileSync(
+        formatsOnlyFile,
+        `import { email, ipv4, ipv6, isoDate, isoTime, jsonString, url, uuid } from "modvia/formats";
+
+export const Id = uuid();
+export const Contact = email().trim().lowercase();
+export const Endpoint = url().https();
+export const HostV4 = ipv4();
+export const HostV6 = ipv6();
+export const BirthDate = isoDate();
+export const AlarmTime = isoTime();
+export const RawJson = jsonString();
+`,
+        "utf8",
+      );
+
+      writeFileSync(
+        subpathsFile,
+        `import { Model } from "modvia";
+import { Codec } from "modvia/codec";
+import { email, jsonOf, uuid } from "modvia/formats";
+
+export const Id = uuid();
+export const Contact = email().trim().lowercase();
+export const WireUser = jsonOf(Model.define({ fields: { id: Id, contact: Contact } }));
+export const WrappedWire = Codec.extendStandard(WireUser, { schemaVersion: 1 });
+`,
+        "utf8",
+      );
+
+      const tscBin = resolve(import.meta.dirname, "../node_modules/.bin/tsc");
+      const baseFlags = [
+        "--ignoreConfig",
+        "--strict",
+        "--declaration",
+        "--emitDeclarationOnly",
+        "--exactOptionalPropertyTypes",
+        "--module",
+        "NodeNext",
+        "--moduleResolution",
+        "NodeNext",
+        "--target",
+        "ES2023",
+        "--rootDir",
+        tempDir,
+      ];
+      for (const [idx, files] of [
+        [modviaOnlyFile],
+        [codecOnlyFile],
+        [formatsOnlyFile],
+        [modviaOnlyFile, codecOnlyFile, formatsOnlyFile, subpathsFile],
+      ].entries()) {
+        execFileSync(tscBin, [...baseFlags, "--outDir", join(tempDir, `out-${idx}`), ...files], {
+          encoding: "utf8",
+        });
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

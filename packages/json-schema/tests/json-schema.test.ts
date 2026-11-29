@@ -192,12 +192,6 @@ describe("@modvia/json-schema — toJsonSchema & withJsonSchema", () => {
       required: ["kind", "body"],
     });
 
-    const InvertedIso = Codec.invert(isoDateTime());
-    expect(toJsonSchema(InvertedIso, { side: "data", includeSchemaUri: false })).toStrictEqual({
-      type: "string",
-      format: "date-time",
-    });
-
     const Flex = Codec.union(int(), literal("auto", false));
     expect(toJsonSchema(Flex, { includeSchemaUri: false })).toStrictEqual({
       anyOf: [{ type: "integer" }, { enum: ["auto", false] }],
@@ -240,7 +234,7 @@ describe("@modvia/json-schema — toJsonSchema & withJsonSchema", () => {
   test("自动检测 Codec.lazy 自引用递归环并提升为 $defs / definitions 引用", () => {
     interface CategoryData {
       readonly id: string;
-      readonly children: readonly CategoryData[];
+      readonly children: CategoryData[];
     }
     interface CategoryDTO {
       id: string;
@@ -337,7 +331,7 @@ describe("@modvia/json-schema — toJsonSchema & withJsonSchema", () => {
     }
 
     const converter = acceptStandardJson(Task);
-    expect(Task.brand<"VerifiedTask">()).toBe(Task);
+    expect(Task.brand<"VerifiedTask">()).not.toBe(Task);
     expectTypeOf(Task.parse({ task_id: "550e8400-e29b-41d4-a716-446655440000" })).toEqualTypeOf<{
       readonly taskId: string;
       readonly done: boolean;

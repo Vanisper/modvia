@@ -1,4 +1,5 @@
-import type { CodecLike, CodecOrField, Field, FieldLike } from "../../codec/core/types.ts";
+import type { Field } from "../../codec/core/namespace.ts";
+import type { CodecOrField, StandardCodec, StandardField } from "../../codec/core/types.ts";
 
 export type AliasKind = "snake_case" | "kebab-case" | "custom";
 
@@ -38,23 +39,25 @@ type UpperAlpha =
 type LowerAlpha = Lowercase<UpperAlpha>;
 type LowerOrDigit = LowerAlpha | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9";
 
+/** 累加器尾递归词法切分：支持超长字段名且不触发 TS2589 递归深度上限 */
 type DelimitedCase<
   S extends string,
   Delimiter extends string,
   Prev extends string = "",
+  Acc extends string = "",
 > = S extends `${infer C}${infer Rest}`
   ? C extends UpperAlpha
     ? Prev extends LowerOrDigit
-      ? `${Delimiter}${Lowercase<C>}${DelimitedCase<Rest, Delimiter, C>}`
+      ? DelimitedCase<Rest, Delimiter, C, `${Acc}${Delimiter}${Lowercase<C>}`>
       : Prev extends UpperAlpha
         ? Rest extends `${infer Next}${string}`
           ? Next extends LowerAlpha
-            ? `${Delimiter}${Lowercase<C>}${DelimitedCase<Rest, Delimiter, C>}`
-            : `${Lowercase<C>}${DelimitedCase<Rest, Delimiter, C>}`
-          : `${Lowercase<C>}${DelimitedCase<Rest, Delimiter, C>}`
-        : `${Lowercase<C>}${DelimitedCase<Rest, Delimiter, C>}`
-    : `${C}${DelimitedCase<Rest, Delimiter, C>}`
-  : "";
+            ? DelimitedCase<Rest, Delimiter, C, `${Acc}${Delimiter}${Lowercase<C>}`>
+            : DelimitedCase<Rest, Delimiter, C, `${Acc}${Lowercase<C>}`>
+          : DelimitedCase<Rest, Delimiter, C, `${Acc}${Lowercase<C>}`>
+        : DelimitedCase<Rest, Delimiter, C, `${Acc}${Lowercase<C>}`>
+    : DelimitedCase<Rest, Delimiter, C, `${Acc}${C}`>
+  : Acc;
 
 export type SnakeCase<S extends string> = string extends S ? string : DelimitedCase<S, "_">;
 
@@ -67,22 +70,34 @@ export type MapAliasedKey<Key extends string, Kind extends AliasKind> = Kind ext
     : string;
 
 type BindFieldSource<Entry, MappedSource extends string> =
-  Entry extends FieldLike<infer T, infer E, infer Source, infer Presence>
-    ? Source extends string
+  Entry extends StandardField<infer T, infer E, infer Source, infer Presence>
+    ? [Source] extends [string]
       ? Entry
-      : Field<T, E, MappedSource, Presence>
-    : Entry extends CodecLike<infer T, infer E>
+      : Field<T, E, Exclude<Source, undefined> | MappedSource, Presence>
+    : Entry extends StandardCodec<infer T, infer E>
       ? Field<T, E, MappedSource, "required">
       : never;
 
+type NormalizeModelKey<Key extends PropertyKey> = Key extends symbol
+  ? never
+  : Key extends number
+    ? `${Key}`
+    : Key;
+
+export type NormalizeFieldKeys<Fields extends Readonly<Record<string, CodecOrField>>> = {
+  readonly [Key in keyof Fields as NormalizeModelKey<Key>]: Fields[Key];
+};
+
 export type ApplyAlias<
   Fields extends Readonly<Record<string, CodecOrField>>,
-  Kind extends AliasKind,
-> = {
-  readonly [Key in keyof Fields]: Key extends string
-    ? BindFieldSource<Fields[Key], MapAliasedKey<Key, Kind>>
-    : Fields[Key];
-};
+  Kind extends AliasKind | undefined,
+> = [Kind] extends [AliasKind]
+  ? {
+      readonly [Key in keyof Fields as NormalizeModelKey<Key>]: Key extends string | number
+        ? BindFieldSource<Fields[Key], MapAliasedKey<`${Key}`, Kind>>
+        : Fields[Key];
+    }
+  : NormalizeFieldKeys<Fields>;
 
 const snakeCaseStrategy: Alias<"snake_case"> = Object.freeze({
   kind: "snake_case",
@@ -116,9 +131,9 @@ function defineAlias(mapKey: (key: string) => string): Alias<"custom"> {
 
 /** 模型级字段外部键别名策略集合（含内置 snakeCase / kebabCase 与自定义 Alias.define） */
 export const Alias = Object.freeze({
-  /** 将模型属性名按编译期与运行期同步规则映射为 snake_case 外部键别名 */
+  /** 将模型属性名按编译期与运行期完全一致的 ASCII 词边界规则映射为 snake_case 外部键别名 */
   snakeCase: snakeCaseStrategy,
-  /** 将模型属性名按编译期与运行期同步规则映射为 kebab-case 外部键别名 */
+  /** 将模型属性名按编译期与运行期完全一致的 ASCII 词边界规则映射为 kebab-case 外部键别名 */
   kebabCase: kebabCaseStrategy,
   /** 创建自定义模型级外部键别名策略（字段显式 .alias() 声明始终优先于模型级 alias 策略） */
   define: defineAlias,
@@ -128,5 +143,5 @@ function splitIdentifierWords(input: string, delimiter: string): string {
   return input
     .replace(/([A-Z]+)([A-Z][a-z])/g, `$1${delimiter}$2`)
     .replace(/([a-z0-9])([A-Z])/g, `$1${delimiter}$2`)
-    .toLowerCase();
+    .replace(/[A-Z]/g, (char) => char.toLowerCase());
 }

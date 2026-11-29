@@ -1,23 +1,23 @@
 import { freezeIssueParams, INVALID, type Invalid, type IssueCollector } from "./collector.ts";
 import { ValidationError } from "./errors.ts";
-import { isFieldLike } from "./field.ts";
+import { assertValueCodec } from "./guards.ts";
 import { kernelOf, type Kernel, type Side, type Step } from "./internals.ts";
 import type {
   CodecContext,
   CodecIssueInput,
-  CodecLike,
   DecodeContext,
   EncodeContext,
   Failed,
   IssueCode,
   IssueParams,
   PathSegment,
+  StandardCodec,
 } from "./types.ts";
 
-export type SegmentMapper = (segment: PathSegment) => PathSegment;
+export type PathMapper = (path: readonly PathSegment[]) => readonly PathSegment[];
 
 const abortBrand = Symbol("modvia.abort");
-const FAILED = Object.freeze({}) as Failed;
+const issuedFailedMarkers = new WeakSet<object>();
 const CLOSED_CONTEXT_MESSAGE = "Codec context cannot be used after its callback has returned";
 
 interface AbortSignal {
@@ -35,21 +35,44 @@ function isAbortSignal(value: unknown): value is AbortSignal {
   );
 }
 
+function createFailedMarker(): Failed {
+  const marker = Object.freeze({}) as Failed;
+  issuedFailedMarkers.add(marker);
+  return marker;
+}
+
+function isIssuedFailedMarker(value: unknown): boolean {
+  return typeof value === "object" && value !== null && issuedFailedMarkers.has(value);
+}
+
+function assertValidPathSegments(path: unknown): asserts path is readonly PathSegment[] {
+  if (!Array.isArray(path)) {
+    throw new TypeError("context.issue path must be an array of string or integer segments");
+  }
+  for (let i = 0; i < path.length; i++) {
+    const seg = path[i];
+    if (typeof seg !== "string" && !(typeof seg === "number" && Number.isSafeInteger(seg))) {
+      throw new TypeError("context.issue path segments must be strings or safe integers");
+    }
+  }
+}
+
 let closeContext: (context: CheckContext) => void;
 let assertContextOpen: (context: CheckContext) => void;
 let collectorOf: (context: CheckContext) => IssueCollector;
+let failedMarkerOf: (context: CheckContext) => Failed;
 
 /**
- * 回调期轻量执行上下文基类：方法位于冻结原型，生命周期与收集器完全封装在私有字段内
- *
- * @description 每次回调独立实例化（无跨调用复用），避免重复分配闭包与 per-call Object.freeze
+ * 回调期轻量执行上下文基类：无构造期闭包捕获，原型上提供惰性绑定的 failed 访问器，保留 V8 标量替换优化
  */
 class CheckContext implements CodecContext {
   #open = true;
   readonly #collector: IssueCollector;
-  readonly #pathMapper: (() => SegmentMapper | undefined) | undefined;
+  readonly #pathMapper: (() => PathMapper | undefined) | undefined;
   #mapperResolved = false;
-  #mapper: SegmentMapper | undefined;
+  #mapper: PathMapper | undefined;
+  #failedMarker: Failed | undefined;
+  #boundFailed: ((this: void, value: unknown) => value is Failed) | undefined;
 
   static {
     closeContext = (context) => {
@@ -59,15 +82,24 @@ class CheckContext implements CodecContext {
       if (!context.#open) throw new Error(CLOSED_CONTEXT_MESSAGE);
     };
     collectorOf = (context) => context.#collector;
+    failedMarkerOf = (context) => (context.#failedMarker ??= createFailedMarker());
   }
 
-  constructor(collector: IssueCollector, pathMapper?: () => SegmentMapper | undefined) {
+  constructor(collector: IssueCollector, pathMapper?: () => PathMapper | undefined) {
     this.#collector = collector;
     this.#pathMapper = pathMapper;
   }
 
+  get failed(): (this: void, value: unknown) => value is Failed {
+    return (this.#boundFailed ??= (value: unknown): value is Failed =>
+      this.#failedMarker !== undefined && value === this.#failedMarker);
+  }
+
   fail(code: IssueCode, message: string, params?: IssueParams): never {
     if (!this.#open) throw new Error(CLOSED_CONTEXT_MESSAGE);
+    if (typeof code !== "string" || code.length === 0 || typeof message !== "string") {
+      throw new TypeError("context.fail requires a non-empty code and a message string");
+    }
     const frozenParams = freezeIssueParams(params);
     const signal: AbortSignal =
       frozenParams === undefined
@@ -89,22 +121,22 @@ class CheckContext implements CodecContext {
       throw new TypeError("context.issue requires a non-empty code and a message string");
     }
     const rawPath = detail.path;
-    if (!rawPath || rawPath.length === 0) {
+    if (rawPath === undefined) {
       this.#collector.add(detail.code, detail.message, detail.params);
-      return FAILED;
+      return failedMarkerOf(this);
+    }
+    assertValidPathSegments(rawPath);
+    if (rawPath.length === 0) {
+      this.#collector.add(detail.code, detail.message, detail.params);
+      return failedMarkerOf(this);
     }
     const mapper = this.#resolveMapper();
-    const path =
-      mapper !== undefined ? [mapper(rawPath[0] as PathSegment), ...rawPath.slice(1)] : rawPath;
+    const path = mapper !== undefined ? mapper(rawPath) : rawPath;
     this.#collector.addAt(path, detail.code, detail.message, detail.params);
-    return FAILED;
+    return failedMarkerOf(this);
   }
 
-  failed(this: void, value: unknown): value is Failed {
-    return value === FAILED;
-  }
-
-  #resolveMapper(): SegmentMapper | undefined {
+  #resolveMapper(): PathMapper | undefined {
     if (!this.#mapperResolved) {
       this.#mapper = this.#pathMapper?.();
       this.#mapperResolved = true;
@@ -130,24 +162,22 @@ class HandlerContext<S extends object> extends CheckContext {
     return this.#state;
   }
 
-  run(child: CodecLike<unknown, unknown>, input: unknown, at?: PathSegment): unknown {
+  run(child: StandardCodec<unknown, unknown>, input: unknown, at?: PathSegment): unknown {
     assertContextOpen(this);
     if (child !== this.#lastChild) {
-      if (isFieldLike(child) || typeof child !== "object" || child === null) {
-        throw new TypeError("context.run requires a value Codec, not a Field");
-      }
+      assertValueCodec(child, "context.run");
       this.#lastStep = kernelOf(child)[this.#side];
       this.#lastChild = child;
     }
     const collector = collectorOf(this);
     if (at === undefined) {
       const output = this.#lastStep!(input, collector);
-      return output === INVALID ? FAILED : output;
+      return output === INVALID ? failedMarkerOf(this) : output;
     }
     collector.pushSegment(at);
     try {
       const output = this.#lastStep!(input, collector);
-      return output === INVALID ? FAILED : output;
+      return output === INVALID ? failedMarkerOf(this) : output;
     } finally {
       collector.popSegment();
     }
@@ -159,9 +189,9 @@ Object.freeze(HandlerContext.prototype);
 
 /**
  * 在回调上下文内执行用户函数，统一收敛内核契约：
- * - 执行期间记录过任何问题时丢弃返回值并判为失败（多错收集天然成立，零抛错返回直接走此分支）
+ * - 执行期间记录过任何问题时丢弃返回值并判为失败（多错收集天然成立）
  * - context.fail 的中断信号与嵌套 ValidationError 转为问题，其他异常原样传播
- * - 返回 Failed 标记却未记录任何问题时抛 TypeError，守住「失败 ⇒ 至少一条问题」
+ * - 跨调用伪造返回历史 Failed 标记却未记录任何问题时抛 TypeError，守住「失败 ⇒ 至少一条问题」
  * - 回调结束后立即关闭 context 私有守卫
  */
 function runWithContext<Input, Context extends CheckContext, Output>(
@@ -186,7 +216,7 @@ function runWithContext<Input, Context extends CheckContext, Output>(
     closeContext(context);
   }
   if (collector.mark() > mark) return INVALID;
-  if ((output as unknown) === FAILED) {
+  if (!Object.is(output, input) && isIssuedFailedMarker(output)) {
     throw new TypeError("A codec handler returned a Failed marker without any recorded issue");
   }
   return output;
@@ -197,7 +227,7 @@ export function runCheckRule<T>(
   collector: IssueCollector,
   value: T,
   rule: (value: T, context: CodecContext) => void,
-  pathMapper?: () => SegmentMapper | undefined,
+  pathMapper?: () => PathMapper | undefined,
 ): boolean {
   return (
     runWithContext(new CheckContext(collector, pathMapper), collector, value, rule) === INVALID
@@ -209,8 +239,10 @@ export function handlerKernel<T, Encoded, S extends object>(
   decodeFn: (input: unknown, context: DecodeContext<S>) => T | Failed,
   encodeFn: (input: unknown, context: EncodeContext<S>) => Encoded | Failed,
   state: Readonly<S>,
+  sameType?: boolean,
 ): Kernel<T, Encoded> {
   return {
+    sameType,
     decode: (input, collector) =>
       runWithContext(
         new HandlerContext(collector, "decode", state) as unknown as DecodeContext<S> &

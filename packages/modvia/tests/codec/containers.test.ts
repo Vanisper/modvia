@@ -1,14 +1,17 @@
 import { describe, expect, expectTypeOf, test } from "vite-plus/test";
 import {
   arrayOf,
+  Codec,
   isoDateTime,
   literal,
+  Model,
   number,
   recordOf,
   string,
   tupleOf,
-} from "../../src/codec.ts";
-import { Model, type InferEncoded, type InferValue } from "../../src/index.ts";
+  type InferEncoded,
+  type InferValue,
+} from "../../src/index.ts";
 
 const Metric = Model.define({
   fields: {
@@ -17,7 +20,7 @@ const Metric = Model.define({
   },
 });
 
-describe("containers (recordOf)", () => {
+describe("containers (recordOf / tupleOf / arrayOf)", () => {
   test("recordOf 双向编解码任意字符串键字典并定位动态键错误路径", () => {
     const MetricsMap = recordOf(Metric);
     const decoded = MetricsMap.decode({
@@ -25,8 +28,8 @@ describe("containers (recordOf)", () => {
       likes: { count: 2, updated_at: "2026-11-09T01:00:00Z" },
     });
 
-    expect(decoded.views.count).toBe(10);
-    expect(decoded.views.updatedAt).toEqual(new Date("2026-11-09T00:00:00.000Z"));
+    expect(decoded.views?.count).toBe(10);
+    expect(decoded.views?.updatedAt).toEqual(new Date("2026-11-09T00:00:00.000Z"));
 
     expect(MetricsMap.encode(decoded)).toStrictEqual({
       views: { count: 10, updated_at: "2026-11-09T00:00:00.000Z" },
@@ -50,7 +53,7 @@ describe("containers (recordOf)", () => {
     }
   });
 
-  test("recordOf 支持受限键 Codec、检测转换后键名冲突并安全处理 __proto__", () => {
+  test("recordOf 独立追踪转换后键名冲突（即使对应值校验失败亦不吞没 record.duplicate_key），并安全处理 __proto__", () => {
     const Locale = literal("zh-CN", "en-US");
     const Messages = recordOf(Locale, string().trim().nonEmpty());
 
@@ -70,14 +73,33 @@ describe("containers (recordOf)", () => {
       Partial<Record<"zh-CN" | "en-US", string>>
     >();
 
-    // 键转换后发生碰撞时报告 record.duplicate_key
     const TrimmedDict = recordOf(string().trim(), number());
     expect(TrimmedDict.safeDecode({ a: 1, " a ": 2 })).toMatchObject({
       ok: false,
       issues: [{ path: [" a "], code: "record.duplicate_key" }],
     });
+    // 首项或次项的值校验失败时仍完整报告键碰撞错误
+    expect(TrimmedDict.safeParse({ a: "bad", " a ": 2 })).toMatchObject({
+      ok: false,
+      issues: [
+        { path: ["a"], code: "type.number" },
+        { path: [" a "], code: "record.duplicate_key" },
+      ],
+    });
+    expect(TrimmedDict.safeParse({ a: 1, " a ": "bad" })).toMatchObject({
+      ok: false,
+      issues: [
+        { path: [" a "], code: "type.number" },
+        { path: [" a "], code: "record.duplicate_key" },
+      ],
+    });
 
-    // __proto__ 自有键安全往返
+    const NonStringKey = Codec.define<string, string>({
+      decode: () => 123 as unknown as string,
+      encode: (x) => String(x),
+    });
+    expect(() => recordOf(NonStringKey, number()).safeParse({ a: 1 })).toThrow(TypeError);
+
     const RawDict = recordOf(string());
     const protoPayload: unknown = JSON.parse('{"__proto__":"safe"}');
     const decodedProto = RawDict.parse(protoPayload);
@@ -121,15 +143,23 @@ describe("containers (recordOf)", () => {
     expect(() => tupleOf(string().optional())).toThrow(TypeError);
   });
 
-  test("arrayOf 支持链式 nonEmpty、minLength、maxLength 与 length 派生，并在越界时短路返回稳定错误码", () => {
-    const BoundedTags = arrayOf(string().nonEmpty()).nonEmpty().maxLength(3);
-
-    expect(BoundedTags.decode(["a", "b"])).toStrictEqual(["a", "b"]);
-    expect(BoundedTags.safeDecode([])).toMatchObject({
-      ok: false,
-      issues: [{ path: [], code: "array.min_length" }],
+  test("arrayOf 支持链式长度区间交集收紧（满足无条件交换律，不静默弱化已有下界）", () => {
+    const BoundedTags = arrayOf(string().nonEmpty()).minLength(3).nonEmpty().maxLength(5);
+    expect(Codec.inspect(BoundedTags)).toMatchObject({
+      kind: "array",
+      minLength: 3,
+      maxLength: 5,
     });
-    expect(BoundedTags.safeEncode(["a", "b", "c", "d"])).toMatchObject({
+    expect(Codec.inspect(arrayOf(string()).nonEmpty().minLength(3))).toStrictEqual(
+      Codec.inspect(arrayOf(string()).minLength(3).nonEmpty()),
+    );
+
+    expect(BoundedTags.decode(["a", "b", "c"])).toStrictEqual(["a", "b", "c"]);
+    expect(BoundedTags.safeDecode(["a", "b"])).toMatchObject({
+      ok: false,
+      issues: [{ path: [], code: "array.min_length", params: { minLength: 3 } }],
+    });
+    expect(BoundedTags.safeEncode(["a", "b", "c", "d", "e", "f"])).toMatchObject({
       ok: false,
       issues: [{ path: [], code: "array.max_length" }],
     });

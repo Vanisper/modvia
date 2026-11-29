@@ -18,8 +18,8 @@ import {
 } from "../../src/index.ts";
 
 /** 往返收敛律：任意合法业务值 t 满足 decode(encode(t)) ≡ t */
-function assertEncodeRoundTrip<T>(
-  codec: Codec<T, unknown>,
+function assertEncodeRoundTrip<T, E>(
+  codec: Codec<T, E>,
   values: fc.Arbitrary<T>,
   equals: (left: T, right: T) => boolean = Object.is,
 ): void {

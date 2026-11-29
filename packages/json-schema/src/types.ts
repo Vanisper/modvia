@@ -1,4 +1,4 @@
-import type { CodecLike, InferEncoded, InferValue, StandardSchemaV1 } from "modvia";
+import type { InferEncoded, InferValue, StandardCodec, StandardSchemaV1 } from "modvia";
 
 export type JsonSchemaTarget = "draft-2020-12" | "draft-07" | "openapi-3.0";
 
@@ -43,7 +43,7 @@ export declare namespace StandardJSONSchemaV1 {
   }
 }
 
-export type WithJsonSchema<C extends CodecLike<unknown, unknown>> = C & {
+export type WithJsonSchema<C extends StandardCodec> = C & {
   readonly "~standard": StandardSchemaV1.Props<InferEncoded<C>, InferValue<C>> &
     StandardJSONSchemaV1.Props<InferEncoded<C>, InferValue<C>>;
 };

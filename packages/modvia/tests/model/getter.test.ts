@@ -137,23 +137,24 @@ describe("声明字段的 getter", () => {
     expect(thrown).toBe(error);
   });
 
-  test("可选字段的 getter 返回 undefined 时保留键并校验值", () => {
+  test("可选字段的 getter 返回 undefined 时作为缺省省略，必填字段返回 undefined 时校验报错", () => {
     class Draft {
-      get count() {
+      get count(): number | undefined {
         return undefined;
       }
     }
     const draft = new Draft();
-    const quantity = number().alias("quantity").optional();
-    const Numeric = Model.define({ fields: { count: quantity } });
-    const Clearable = Model.define({ fields: { count: quantity.or(undefined) } });
+    const OptionalNumeric = Model.define({
+      fields: { count: number().alias("quantity").optional() },
+    });
 
-    expect(() => Numeric.dump(draft)).toThrow(
+    expect(OptionalNumeric.encode(draft)).toStrictEqual({});
+    expect(OptionalNumeric.dump(draft)).toStrictEqual({});
+    expect(() => Quantity.dump(draft)).toThrow(
       expect.objectContaining({
         issues: [expect.objectContaining({ path: ["count"], code: "type.number" })],
       }),
     );
-    expect(Clearable.encode(draft)).toStrictEqual({ quantity: undefined });
   });
 
   test("基础和派生模型均能编码 Map.size，解码仍要求普通对象", () => {

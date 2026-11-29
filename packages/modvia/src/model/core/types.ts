@@ -1,24 +1,30 @@
+import type { Field } from "../../codec/core/namespace.ts";
 import type {
-  Codec,
-  CodecLike,
   CodecOrField,
-  Field,
-  FieldLike,
   FieldPresence,
+  StandardCodec,
+  StandardField,
 } from "../../codec/core/types.ts";
 
 export type FieldRecord = Readonly<Record<string, CodecOrField>>;
 
+type EquivalentKeys<K extends PropertyKey> = K extends string
+  ? K | (K extends `${infer N extends number}` ? N : never)
+  : K extends number
+    ? K | `${K}`
+    : K;
+
 export type MergeFields<Base extends FieldRecord, Extra extends FieldRecord> = Omit<
   Base,
-  keyof Extra
-> &
-  Extra;
+  EquivalentKeys<keyof Extra> | symbol
+> & {
+  readonly [K in keyof Extra as K extends symbol ? never : K extends number ? `${K}` : K]: Extra[K];
+};
 
 export type OptionalizeField<C> =
-  C extends FieldLike<infer T, infer E, infer Source, infer _Presence>
+  C extends StandardField<infer T, infer E, infer Source, infer _Presence>
     ? Field<T, E, Source, "optional">
-    : C extends CodecLike<infer T, infer E>
+    : C extends StandardCodec<infer T, infer E>
       ? Field<T, E, undefined, "optional">
       : never;
 
@@ -26,58 +32,32 @@ export type PartialFields<
   Fields extends FieldRecord,
   Keys extends PropertyKey = Exclude<keyof Fields, symbol>,
 > = {
-  readonly [K in keyof Fields]: K extends Keys ? OptionalizeField<Fields[K]> : Fields[K];
+  readonly [K in keyof Fields as Exclude<K, symbol>]: K extends Keys
+    ? OptionalizeField<Fields[K]>
+    : Fields[K];
 };
 
-/** 从声明字段构造业务对象，并将业务输出编码回外部 DTO */
-export interface Model<
-  Data,
-  DTO,
-  Out extends Data = Data,
-  Fields extends FieldRecord = Record<never, never>,
-> extends Codec<Out, DTO> {
-  /** 模型声明的只读字段描述符表 */
-  readonly fields: Readonly<Fields>;
-  /** 挑选指定字段派生子模型，保留原字段的外部别名与缺省规则 */
-  pick<const Key extends Exclude<keyof Fields, symbol>>(
-    ...keys: readonly Key[]
-  ): ModelOf<Pick<Fields, Key>>;
-  /** 剔除指定字段派生子模型，保留其余字段的外部别名与缺省规则 */
-  omit<const Key extends Exclude<keyof Fields, symbol>>(
-    ...keys: readonly Key[]
-  ): ModelOf<Omit<Fields, Key>>;
-  /** 将全部字段转为可选键派生新模型（保留外部别名，移除创建期缺键默认值） */
-  partial(): ModelOf<PartialFields<Fields>>;
-  /** 将指定字段转为可选键派生新模型（保留外部别名，移除创建期缺键默认值） */
-  partial<const Key extends Exclude<keyof Fields, symbol>>(
-    ...keys: readonly [Key, ...Key[]]
-  ): ModelOf<PartialFields<Fields, Key>>;
-  /** 追加或覆写字段派生新模型，定义期重新检查外部键唯一性 */
-  extend<const Extra extends FieldRecord>(fields: Extra): ModelOf<MergeFields<Fields, Extra>>;
-  /** 派生严格对象模型：解码遇到未声明的自有属性时报告 object.unknown_key 错误 */
-  strict(): Model<Data, DTO, Out, Fields>;
-  /** 用新工厂替换实例构造步骤，工厂接收完整校验后的基础字段数据 */
-  withFactory<Next extends Data>(factory: (data: Data) => Next): Model<Data, DTO, Next, Fields>;
-}
+/** 排除函数与数组作为模型工厂返回类型（Model 编码端要求非数组对象） */
+export type ValidFactoryOutput<Data, Next> = Next extends Data
+  ? Next extends (...args: never[]) => unknown
+    ? never
+    : Next extends readonly unknown[]
+      ? never
+      : Next
+  : never;
 
-/** 具备指定判别字段的模型分支契约，供 taggedUnion 编译期校验分支结构 */
+export type RequiredDiscriminatorEntry =
+  | StandardCodec
+  | StandardField<unknown, unknown, string | undefined, "required">;
+
+/** 具备指定必填判别字段的标准模型分支契约，供 Model.union 编译期校验分支结构 */
 export interface TaggedModelLike<
   Discriminator extends string,
   Out = Record<Discriminator, unknown>,
   DTO = unknown,
-> extends CodecLike<Out, DTO> {
-  readonly [Symbol.toStringTag]: "modvia.Codec";
-  readonly fields: Readonly<Record<Discriminator, CodecOrField>>;
+> extends StandardCodec<Out, DTO> {
+  readonly fields: Readonly<Record<Discriminator, RequiredDiscriminatorEntry>>;
 }
-
-export type InferData<M> =
-  M extends Model<infer Data, infer _DTO, infer _Out, infer _Fields> ? Data : never;
-
-export type InferDTO<M> =
-  M extends Model<infer _Data, infer DTO, infer _Out, infer _Fields> ? DTO : never;
-
-export type InferModel<M> =
-  M extends Model<infer _Data, infer _DTO, infer Out, infer _Fields> ? Out : never;
 
 interface FieldMeta<
   Source extends string | undefined = string | undefined,
@@ -93,7 +73,7 @@ type SourceOf<C, Key extends PropertyKey> =
 
 // 别名由运行时分支决定时，DTO 中的各个候选键均可能省略
 type VariableKey<Key extends PropertyKey, All = Key> = Key extends unknown
-  ? {} extends Record<Key, unknown>
+  ? Record<never, never> extends Record<Key, unknown>
     ? true
     : [All] extends [Key]
       ? false
@@ -111,45 +91,47 @@ type CanOmit<C, Key extends PropertyKey, Side> = "optional" extends Extract<
       : VariableKey<SourceOf<C, Key>>
     : false;
 
-// 逐个字段表推导必填与可选键，保留联合分支与索引签名中的已知字段
-type FieldLayout<Fields, Side extends "data" | "dto"> = Fields extends unknown
-  ? {
-      [
-        K in keyof Fields as CanOmit<Fields[K], K, Side> extends true ? never : Exclude<K, symbol>
-      ]: Fields[K];
-    } & {
-      [
-        K in keyof Fields as CanOmit<Fields[K], K, Side> extends true ? Exclude<K, symbol> : never
-      ]?: Fields[K];
-    }
-  : never;
-
 type ValueOf<C> =
-  C extends FieldLike<infer Value, infer _Encoded>
+  C extends StandardField<infer Value, infer _Encoded>
     ? Value
-    : C extends CodecLike<infer Value, infer _Encoded>
+    : C extends StandardCodec<infer Value, infer _Encoded>
       ? Value
       : never;
 
 // 动态别名推导为索引签名时，按具体键读取可能得到 undefined
 type EncodedOf<C> =
-  C extends FieldLike<infer _Value, infer Encoded>
+  C extends StandardField<infer _Value, infer Encoded>
     ? Encoded
-    : C extends CodecLike<infer _Value, infer Encoded>
+    : C extends StandardCodec<infer _Value, infer Encoded>
       ? Encoded
       : Extract<C, undefined>;
 
-type DataOf<Fields> = {
-  readonly [Key in keyof Fields]: ValueOf<Fields[Key]>;
-};
+export type DataShape<Fields> = Fields extends unknown
+  ? {
+      readonly [
+        K in keyof Fields as CanOmit<Fields[K], K, "data"> extends true ? never : Exclude<K, symbol>
+      ]: ValueOf<Fields[K]>;
+    } & {
+      readonly [
+        K in keyof Fields as CanOmit<Fields[K], K, "data"> extends true ? Exclude<K, symbol> : never
+      ]?: ValueOf<Fields[K]> | undefined;
+    }
+  : never;
 
-type DTOOf<Fields> = {
-  [Key in keyof Fields as SourceOf<NonNullable<Fields[Key]>, Key>]: EncodedOf<Fields[Key]>;
-};
+export type DTOShape<Fields> = Fields extends unknown
+  ? {
+      -readonly [
+        K in keyof Fields as CanOmit<Fields[K], K, "dto"> extends true
+          ? never
+          : SourceOf<NonNullable<Fields[K]>, Exclude<K, symbol>>
+      ]: EncodedOf<Fields[K]>;
+    } & {
+      -readonly [
+        K in keyof Fields as CanOmit<Fields[K], K, "dto"> extends true
+          ? SourceOf<NonNullable<Fields[K]>, Exclude<K, symbol>>
+          : never
+      ]?: EncodedOf<Fields[K]> | undefined;
+    }
+  : never;
 
-export type ModelOf<Fields extends FieldRecord> = Model<
-  DataOf<FieldLayout<Fields, "data">>,
-  DTOOf<FieldLayout<Fields, "dto">>,
-  DataOf<FieldLayout<Fields, "data">>,
-  Fields
->;
+export type SimplifyObject<T> = { [K in keyof T]: T[K] } & {};

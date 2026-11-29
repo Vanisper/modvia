@@ -1,6 +1,6 @@
 import { formatLiteral } from "../../shared/value.ts";
 import type { Invalid, IssueCollector } from "./collector.ts";
-import type { CodecContext, Failed, FieldLiteral, IssueParams, PathSegment } from "./types.ts";
+import type { CodecContext, Failed, IssueParams, LiteralValue, PathSegment } from "./types.ts";
 
 /** 内置问题构造结果：携带稳定错误码、默认英文消息与可选结构化参数，可直接传入 context.issue */
 export interface BuiltinIssue<Code extends string = string> {
@@ -154,13 +154,13 @@ export const builtinIssues = {
   objectUnknownKey: (key: string) =>
     makeIssue("object.unknown_key", `Unknown field: ${key}`, { key }),
 
-  literalNoMatch: (expected: readonly FieldLiteral[]) =>
+  literalNoMatch: (expected: readonly LiteralValue[]) =>
     makeIssue("literal.no_match", `Expected literal: ${expected.map(formatLiteral).join(", ")}`, {
       expected,
     }),
 
   unionNoMatch: () => UNION_NO_MATCH,
-  unionUnknownTag: (discriminator: string, expected: readonly FieldLiteral[]) =>
+  unionUnknownTag: (discriminator: string, expected: readonly LiteralValue[]) =>
     makeIssue(
       "union.unknown_tag",
       `Expected discriminator "${discriminator}" to be one of: ${expected.map(formatLiteral).join(", ")}`,

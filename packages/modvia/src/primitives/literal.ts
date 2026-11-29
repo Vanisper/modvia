@@ -1,30 +1,45 @@
-import { defineCodec } from "../codec/core/define.ts";
-import { builtinIssues } from "../codec/core/issues.ts";
-import type { Codec, CodecContext, Failed, FieldLiteral } from "../codec/core/types.ts";
-import { deduplicateLiterals, isPrimitiveLiteral } from "../shared/value.ts";
+import { createCodec } from "../codec/core/codec.ts";
+import { freezeIssueParams } from "../codec/core/collector.ts";
+import { assertLiterals } from "../codec/core/guards.ts";
+import { builtinIssues, reportIssue } from "../codec/core/issues.ts";
+import type { Codec } from "../codec/core/namespace.ts";
+import type { LiteralValue } from "../codec/core/types.ts";
+import { deduplicateLiterals } from "../shared/value.ts";
 
-/** 精确匹配一个或多个原始字面量（按 Object.is 比较；纯字符串字面量集在 Schema 导出时自动映射为 enum） */
-export function literal<const Values extends readonly [FieldLiteral, ...FieldLiteral[]]>(
+type NormalizeLiteralType<V> = V extends number ? (0 extends V ? (V extends 0 ? 0 : V) : V) : V;
+
+/**
+ * 精确匹配一个或多个有限原始标量字面量（-0 自动归一为 0）
+ *
+ * @description 仅接受 string、有限 number、boolean 或 null；拒绝空参数、undefined、NaN 与 ±Infinity
+ */
+export function literal<const Values extends readonly [LiteralValue, ...LiteralValue[]]>(
   ...allowedValues: Values
-): Codec<Values[number], Values[number]> {
-  if (allowedValues.length === 0) {
-    throw new RangeError("literal requires at least one value");
-  }
-  if (!allowedValues.every(isPrimitiveLiteral)) {
-    throw new TypeError("literal only accepts string, number, boolean, null, or undefined values");
-  }
+): Codec<NormalizeLiteralType<Values[number]>, NormalizeLiteralType<Values[number]>> {
+  assertLiterals(allowedValues, "literal");
   const values = deduplicateLiterals([], allowedValues);
-  const mismatch = builtinIssues.literalNoMatch(values);
-  const match = (input: unknown, context: CodecContext): Values[number] | Failed => {
+  const rawMismatch = builtinIssues.literalNoMatch(values);
+  const mismatch = Object.freeze({
+    code: rawMismatch.code,
+    message: rawMismatch.message,
+    params: freezeIssueParams(rawMismatch.params)!,
+  });
+  const step = (input: unknown, collector: Parameters<typeof reportIssue>[0]) => {
+    const normalized = Object.is(input, -0) ? 0 : input;
     for (const candidate of values) {
-      if (Object.is(input, candidate)) return candidate as Values[number];
+      if (Object.is(normalized, candidate)) {
+        return candidate as NormalizeLiteralType<Values[number]>;
+      }
     }
-    return context.issue(mismatch);
+    return reportIssue(collector, mismatch);
   };
 
-  return defineCodec<Values[number], Values[number]>({
-    decode: match,
-    encode: match,
-    descriptor: { kind: "literal", values },
-  });
+  return createCodec(
+    {
+      sameType: true,
+      decode: step,
+      encode: step,
+    },
+    { kind: "literal", values },
+  );
 }

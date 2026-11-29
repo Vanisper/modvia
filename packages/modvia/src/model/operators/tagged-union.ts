@@ -1,17 +1,30 @@
-import { createCodec, promoteToCodec } from "../../codec/core/codec.ts";
+import { createCodec } from "../../codec/core/codec.ts";
 import { staticLiterals } from "../../codec/core/descriptor.ts";
+import { assertValueCodec } from "../../codec/core/guards.ts";
 import { descriptorOf, kernelOf, type Kernel } from "../../codec/core/internals.ts";
 import { builtinIssues, reportIssue, reportIssueAt } from "../../codec/core/issues.ts";
-import type { Codec, FieldLiteral, InferEncoded, InferValue } from "../../codec/core/types.ts";
+import type { Codec } from "../../codec/core/namespace.ts";
+import type {
+  InferEncoded,
+  InferValue,
+  LiteralValue,
+  StandardCodec,
+} from "../../codec/core/types.ts";
 import { isObject, isPlainObject } from "../../shared/object.ts";
 import { formatLiteral } from "../../shared/value.ts";
+import { preReadEncoderOf, type PreReadModelEncoder } from "../core/define.ts";
 import { missingField, readModelField, resolveFields } from "../core/fields.ts";
 import type { TaggedModelLike } from "../core/types.ts";
+
+interface BranchRuntime {
+  readonly kernel: Kernel;
+  readonly preReadEncode: PreReadModelEncoder | undefined;
+}
 
 /**
  * 按共有字面量判别字段组合多个模型，实现 O(1) 多态双向分发
  *
- * @description 解码按判别字段的外部键名查找分支，编码支持读取普通属性或原型链 getter
+ * @description 解码按判别字段的外部键名查找分支，编码仅读取一次普通属性或原型链 getter 并复用结果
  */
 export function taggedUnion<
   Discriminator extends string,
@@ -25,19 +38,20 @@ export function taggedUnion<
   branches: Branches,
 ): Codec<InferValue<Branches[number]>, InferEncoded<Branches[number]>> {
   if (typeof discriminator !== "string") {
-    throw new TypeError("taggedUnion discriminator must be a string field name");
+    throw new TypeError("Model.union discriminator must be a string field name");
   }
   if (!Array.isArray(branches) || branches.length < 2) {
-    throw new RangeError("taggedUnion requires at least two branch models");
+    throw new RangeError("Model.union requires at least two branch models");
   }
 
   let externalKey: string | undefined;
-  const branchByTag = new Map<FieldLiteral, Kernel>();
+  const branchByTag = new Map<LiteralValue, BranchRuntime>();
 
   for (const branch of branches) {
+    assertValueCodec(branch, "Model.union");
     const descriptor = descriptorOf(branch);
     if (descriptor.kind !== "model") {
-      throw new TypeError("taggedUnion branches must be models created with Model.define");
+      throw new TypeError("Model.union branches must be models created with Model.define");
     }
     const tagField = resolveFields(descriptor.fields).find((field) => field.key === discriminator);
     if (tagField === undefined) {
@@ -60,21 +74,24 @@ export function taggedUnion<
     if (tags === undefined || tags.length === 0) {
       throw new TypeError(`Discriminator field "${discriminator}" must use literal()`);
     }
+    const runtime: BranchRuntime = {
+      kernel: kernelOf(branch),
+      preReadEncode: preReadEncoderOf(branch),
+    };
     for (const tag of tags) {
-      if (tag === undefined) {
-        throw new TypeError(`Discriminator field "${discriminator}" cannot use undefined as a tag`);
-      }
-      if (branchByTag.has(tag)) {
+      const normalizedTag = Object.is(tag, -0) ? 0 : tag;
+      if (branchByTag.has(normalizedTag)) {
         throw new RangeError(
-          `Duplicate discriminator tag ${formatLiteral(tag)} for "${discriminator}"`,
+          `Duplicate discriminator tag ${formatLiteral(normalizedTag)} for "${discriminator}"`,
         );
       }
-      branchByTag.set(tag, kernelOf(branch));
+      branchByTag.set(normalizedTag, runtime);
     }
   }
 
   const wireKey = externalKey as string;
   const expectedTags = Object.freeze([...branchByTag.keys()]);
+  const frozenBranches: readonly StandardCodec[] = Object.freeze([...branches]);
 
   const kernel: Kernel = {
     decode(input, collector) {
@@ -84,7 +101,9 @@ export function taggedUnion<
       if (!Object.hasOwn(input, wireKey)) {
         return reportIssueAt(collector, wireKey, builtinIssues.objectMissingKey(wireKey, "decode"));
       }
-      const branch = branchByTag.get(input[wireKey] as FieldLiteral);
+      const rawTag = input[wireKey];
+      const normalizedTag = Object.is(rawTag, -0) ? 0 : rawTag;
+      const branch = branchByTag.get(normalizedTag as LiteralValue);
       if (branch === undefined) {
         return reportIssueAt(
           collector,
@@ -92,7 +111,7 @@ export function taggedUnion<
           builtinIssues.unionUnknownTag(wireKey, expectedTags),
         );
       }
-      return branch.decode(input, collector);
+      return branch.kernel.decode(input, collector);
     },
     encode(input, collector) {
       if (!isObject(input)) {
@@ -106,7 +125,8 @@ export function taggedUnion<
           builtinIssues.objectMissingKey(discriminator, "encode"),
         );
       }
-      const branch = branchByTag.get(tag as FieldLiteral);
+      const normalizedTag = Object.is(tag, -0) ? 0 : tag;
+      const branch = branchByTag.get(normalizedTag as LiteralValue);
       if (branch === undefined) {
         return reportIssueAt(
           collector,
@@ -114,7 +134,10 @@ export function taggedUnion<
           builtinIssues.unionUnknownTag(discriminator, expectedTags),
         );
       }
-      return branch.encode(input, collector);
+      if (branch.preReadEncode !== undefined) {
+        return branch.preReadEncode(input, collector, discriminator, normalizedTag);
+      }
+      return branch.kernel.encode(input, collector);
     },
   };
 
@@ -122,6 +145,6 @@ export function taggedUnion<
     kind: "taggedUnion",
     discriminator,
     externalKey: wireKey,
-    branches: Object.freeze(branches.map((branch) => promoteToCodec(branch))),
+    branches: frozenBranches,
   }) as unknown as Codec<InferValue<Branches[number]>, InferEncoded<Branches[number]>>;
 }

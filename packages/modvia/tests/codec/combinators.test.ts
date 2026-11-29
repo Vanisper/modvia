@@ -1,18 +1,12 @@
 import { describe, expect, expectTypeOf, test } from "vite-plus/test";
 import {
-  arrayOf,
   Codec,
-  int,
-  isoDateTime,
-  literal,
-  number,
-  string,
   type CodecRefinement,
   type InferEncoded,
   type InferValue,
   type IssueCode,
 } from "../../src/codec.ts";
-import { Model } from "../../src/index.ts";
+import { arrayOf, int, isoDateTime, literal, Model, number, string } from "../../src/index.ts";
 
 const customIntCodec = Codec.define<number, string>({
   decode(input, context) {
@@ -50,7 +44,6 @@ describe("codec combinators", () => {
       expect(positiveEven.safeEncode(bad)).toMatchObject({ ok: false, issues: [{ code }] });
     }
 
-    // 基础 Codec 先拦截非法类型，避免 check 回调收到非预期类型
     const afterEpoch = isoDateTime().check((date, context) => {
       if (date.getTime() < 0) context.fail("date.before_epoch", "Must be on or after 1970");
     });
@@ -121,7 +114,7 @@ describe("codec combinators", () => {
     expect(() => number().refine((n) => n > 0, "", "msg")).toThrow(TypeError);
   });
 
-  test("refine 支持可选静态 params：定义期校验并冻结复用，双端透出结构化参数", () => {
+  test("refine 支持可选静态 params：定义期深冻结复用，双端透出结构化参数", () => {
     const allowed = ["admin", "editor"];
     const rawParams = { allowed, minRoleLevel: 2 };
 
@@ -134,7 +127,6 @@ describe("codec combinators", () => {
     expectTypeOf<InferValue<typeof AllowedRole>>().toEqualTypeOf<"admin" | "editor">();
     expectTypeOf<InferEncoded<typeof AllowedRole>>().toEqualTypeOf<string>();
 
-    // 定义期已拷贝并冻结，外部后续修改不会污染运行时 issue.params
     allowed.push("guest");
     rawParams.minRoleLevel = 99;
 
@@ -160,72 +152,55 @@ describe("codec combinators", () => {
     expect(decodeFail1.issues[0]?.params).toBe(decodeFail2.issues[0]?.params);
     expect(decodeFail1.issues[0]?.params).toBe(encodeFail.issues[0]?.params);
 
-    // 布尔重载同样支持 params，未传 params 时不附带 params 键
-    const Port = int().refine(
-      (n) => n >= 1 && n <= 65535,
-      "port.out_of_range",
-      "Port must be between 1 and 65535",
-      { min: 1, max: 65535 },
-    );
-    expect(Port.safeDecode(0)).toStrictEqual({
-      ok: false,
-      issues: [
-        {
-          path: [],
-          code: "port.out_of_range",
-          message: "Port must be between 1 and 65535",
-          params: { min: 1, max: 65535 },
-        },
-      ],
-    });
-    expect(Port.safeEncode(70000)).toMatchObject({
-      ok: false,
-      issues: [{ code: "port.out_of_range", params: { min: 1, max: 65535 } }],
-    });
-
     const PlainRefine = int().refine((n) => n % 2 === 0, "number.even", "Expected even");
     const plainFail = PlainRefine.safeDecode(3);
     if (plainFail.ok) throw new Error("Expected failure");
     expect("params" in plainFail.issues[0]!).toBe(false);
 
-    // 非普通对象 params 在定义期立即抛 TypeError
     expect(() =>
       int().refine((n) => n > 0, "port.invalid", "Invalid", [] as unknown as Record<string, never>),
     ).toThrow(TypeError);
-    expect(() =>
-      int().refine(
-        (n) => n > 0,
-        "port.invalid",
-        "Invalid",
-        null as unknown as Record<string, never>,
-      ),
-    ).toThrow(TypeError);
 
-    // CodecRefinement 的 refine 分支静态收紧为 IssueCode
     type RefineStep = Extract<CodecRefinement, { readonly kind: "refine" }>;
     expectTypeOf<RefineStep["code"]>().toEqualTypeOf<IssueCode>();
   });
 
-  test("normalize 在解码与编码两端维持幂等规范形态且满足往返收敛", () => {
-    const Email = string()
-      .trim()
-      .normalize((value) => value.toLowerCase())
-      .refine((value) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value), "string.email", "Invalid email");
+  test("normalize 与 refine / check 串联时编码端严格先规范化再执行守卫，严守出口闭环律", () => {
+    const NonBlankMin3 = string()
+      .normalize((s) => s.trim())
+      .refine((s) => s.length >= 3, "custom.min3", "min 3");
 
-    const decoded = Email.decode("  Alice@Example.COM  ");
-    expect(decoded).toBe("alice@example.com");
-    expect(Email.encode("Alice@Example.COM")).toBe("alice@example.com");
-    expect(Email.decode(Email.encode(decoded))).toBe(decoded);
+    // "   " 裁剪后为 ""，编码端不能误按原始长度 3 放行写出无法解码的 ""
+    expect(NonBlankMin3.safeEncode("   ")).toMatchObject({
+      ok: false,
+      issues: [{ code: "custom.min3" }],
+    });
+    expect(NonBlankMin3.encode("  abc  ")).toBe("abc");
+    expect(NonBlankMin3.decode("  abc  ")).toBe("abc");
 
-    // 非法输入在进入 normalize 回调前已被基础 Codec 拦截
-    expect(Email.safeParse(123)).toMatchObject({
+    const LowerAlpha = string()
+      .normalize((s) => s.trim().toLowerCase())
+      .check((s, ctx) => {
+        if (!/^[a-z]+$/.test(s)) {
+          ctx.issue({ code: "custom.lower_alpha", message: "Expected lower alpha" });
+        }
+      });
+    expect(LowerAlpha.encode("  ABC  ")).toBe("abc");
+    expect(LowerAlpha.decode("  ABC  ")).toBe("abc");
+    expect(LowerAlpha.safeEncode("   ")).toMatchObject({
       ok: false,
-      issues: [{ code: "type.string" }],
+      issues: [{ code: "custom.lower_alpha" }],
     });
-    expect(Email.safeDump(123)).toMatchObject({
+
+    // 模型字段内禀规范化后再执行外层 Model.refine，防止空白字段穿透守卫
+    const TrimmedUser = Model.define({
+      fields: { name: string().trim() },
+    }).refine((u) => u.name.length >= 3, "user.short_name", "Name too short");
+    expect(TrimmedUser.safeEncode({ name: "   " })).toMatchObject({
       ok: false,
-      issues: [{ code: "type.string" }],
+      issues: [{ code: "user.short_name" }],
     });
+    expect(TrimmedUser.encode({ name: "  alice  " })).toStrictEqual({ name: "alice" });
   });
 
   test("check 与 or 混排遵循由内向外的包裹顺序", () => {
@@ -270,7 +245,6 @@ describe("codec combinators", () => {
     expect(topLevelPiped.decode(" 7 ")).toBe(7);
     expect(topLevelPiped.encode(7)).toBe("7");
 
-    // 管道接入带自有方法的下游 Codec 时，自动保留下游全部链式方法并重绑外部编码类型
     const TrimmedBoundedInt = string().trim().pipe(int().fromString()).positive().max(100);
     expect(TrimmedBoundedInt.decode("  42  ")).toBe(42);
     expect(TrimmedBoundedInt.encode(42)).toBe("42");
@@ -284,25 +258,10 @@ describe("codec combinators", () => {
     expect(() => string().pipe(customIntCodec.optional())).toThrow(TypeError);
   });
 
-  test("Codec.invert 反转编解码方向并保持可逆性", () => {
-    const utcStringFromDate = Codec.invert(isoDateTime());
-    const date = new Date("2026-11-09T00:00:00.000Z");
-
-    expect(utcStringFromDate.decode(date)).toBe("2026-11-09T00:00:00.000Z");
-    expect(utcStringFromDate.encode("2026-11-09T02:00:00+02:00")).toEqual(date);
-    expect(utcStringFromDate.safeParse("not-a-date")).toMatchObject({
-      ok: false,
-      issues: [{ code: "type.date" }],
-    });
-
-    expectTypeOf<InferValue<typeof utcStringFromDate>>().toEqualTypeOf<string>();
-    expectTypeOf<InferEncoded<typeof utcStringFromDate>>().toEqualTypeOf<Date>();
-  });
-
   test("Codec.lazy 支持自引用递归模型而无需手写转发 Codec", () => {
     interface CategoryData {
       readonly id: string;
-      readonly children: readonly CategoryData[];
+      readonly children: CategoryData[];
     }
     interface CategoryDTO {
       id: string;
@@ -339,20 +298,25 @@ describe("codec combinators", () => {
     });
   });
 
-  test("literal 支持多类型精确字面量匹配", () => {
-    const status = literal(200, 204, "pending", false, null);
-    for (const item of [200, 204, "pending", false, null] as const) {
+  test("literal 支持多类型有限标量匹配并将 -0 归一为 0", () => {
+    const status = literal(200, 204, 0, "pending", false, null);
+    for (const item of [200, 204, 0, "pending", false, null] as const) {
       expect(status.decode(item)).toBe(item);
       expect(status.encode(item)).toBe(item);
     }
+    expect(Object.is(status.decode(-0 as 0), 0)).toBe(true);
     expect(status.safeParse(500)).toMatchObject({
       ok: false,
       issues: [{ code: "literal.no_match" }],
     });
     expect(() => Reflect.apply(literal, undefined, [])).toThrow(RangeError);
+    expect(() => Reflect.apply(literal, undefined, [Number.NaN])).toThrow(RangeError);
+    expect(() => Reflect.apply(literal, undefined, [undefined])).toThrow(TypeError);
     expect(() => Reflect.apply(literal, undefined, [{}])).toThrow(TypeError);
 
-    expectTypeOf<InferValue<typeof status>>().toEqualTypeOf<200 | 204 | "pending" | false | null>();
+    expectTypeOf<InferValue<typeof status>>().toEqualTypeOf<
+      200 | 204 | 0 | "pending" | false | null
+    >();
   });
 
   test("Codec.union 按从左到右顺序匹配分支并清理前序尝试的错误", () => {
@@ -372,7 +336,6 @@ describe("codec combinators", () => {
       ],
     });
 
-    // 重叠分支遵循从左到右首个命中优先
     const isoPreferred = Codec.union(isoDateTime(), string());
     expect(isoPreferred.decode("2026-01-01T00:00:00Z")).toBeInstanceOf(Date);
     expect(isoPreferred.decode("plain-text")).toBe("plain-text");

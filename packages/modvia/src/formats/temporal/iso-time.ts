@@ -1,6 +1,7 @@
 import { defineCodec } from "../../codec/core/define.ts";
 import { builtinIssues } from "../../codec/core/issues.ts";
-import type { Codec, CodecContext, Failed } from "../../codec/core/types.ts";
+import type { Codec } from "../../codec/core/namespace.ts";
+import type { CodecContext, Failed } from "../../codec/core/types.ts";
 import { checkIsoTimeString } from "../../scalars/temporal.ts";
 
 function validateIsoTime(input: unknown, context: CodecContext): string | Failed {
@@ -23,7 +24,7 @@ const defaultIsoTimeCodec: Codec<string, string> = defineCodec<string, string>({
   descriptor: { kind: "string", format: "time" },
 });
 
-/** 时间字符串（HH:mm:ss[.sss]）双向编解码器 */
+/** 时间字符串（HH:mm:ss[.fraction]）双向编解码器 */
 export function isoTime(): Codec<string, string> {
   return defaultIsoTimeCodec;
 }

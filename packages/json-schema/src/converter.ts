@@ -1,4 +1,4 @@
-import { Codec, Field, type CodecDescriptor, type CodecOrField, type FieldLiteral } from "modvia";
+import { Codec, Field, type CodecDescriptor, type CodecOrField, type LiteralValue } from "modvia";
 import type {
   JsonSchemaObject,
   JsonSchemaSide,
@@ -375,10 +375,6 @@ function buildDescriptorSchema(
         ? convertNode(descriptor.first, "dto", context)
         : convertNode(descriptor.second, "data", context);
     }
-    case "invert": {
-      const invertedSide: JsonSchemaSide = side === "dto" ? "data" : "dto";
-      return convertNode(descriptor.inner, invertedSide, context);
-    }
     case "lazy": {
       return convertNode(descriptor.resolve(), side, context);
     }
@@ -409,7 +405,7 @@ function buildDescriptorSchema(
 }
 
 function convertLiterals(
-  values: readonly FieldLiteral[],
+  values: readonly LiteralValue[],
   context: ConversionContext,
 ): JsonSchemaObject {
   if (values.length === 1) {
@@ -432,7 +428,7 @@ function convertLiterals(
 }
 
 function convertSingleLiteral(
-  value: FieldLiteral | undefined,
+  value: LiteralValue | undefined,
   context: ConversionContext,
 ): JsonSchemaObject {
   if (value === undefined || Number.isNaN(value)) {
@@ -451,7 +447,7 @@ function convertSingleLiteral(
   return { const: value };
 }
 
-function jsonPrimitiveType(value: FieldLiteral | undefined): string | null {
+function jsonPrimitiveType(value: LiteralValue | undefined): string | null {
   if (value === null) return "null";
   if (typeof value === "string") return "string";
   if (typeof value === "boolean") return "boolean";

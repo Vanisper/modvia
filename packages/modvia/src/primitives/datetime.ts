@@ -1,6 +1,6 @@
 import { defineCodec } from "../codec/core/define.ts";
 import { builtinIssues } from "../codec/core/issues.ts";
-import type { Codec } from "../codec/core/types.ts";
+import type { Codec } from "../codec/core/namespace.ts";
 import { formatDateToUtcIso, parseIsoDateTimeEpochMs } from "../scalars/temporal.ts";
 
 const defaultIsoDateTimeCodec: Codec<Date, string> = defineCodec<Date, string>({

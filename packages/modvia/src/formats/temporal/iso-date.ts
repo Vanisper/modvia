@@ -1,6 +1,7 @@
 import { defineCodec } from "../../codec/core/define.ts";
 import { builtinIssues } from "../../codec/core/issues.ts";
-import type { Codec, CodecContext, Failed } from "../../codec/core/types.ts";
+import type { Codec } from "../../codec/core/namespace.ts";
+import type { CodecContext, Failed } from "../../codec/core/types.ts";
 import { checkIsoDateString } from "../../scalars/temporal.ts";
 
 function validateIsoDate(input: unknown, context: CodecContext): string | Failed {

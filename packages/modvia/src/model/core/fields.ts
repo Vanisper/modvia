@@ -1,6 +1,7 @@
-import { toField } from "../../codec/core/codec.ts";
-import { kernelOf, type Kernel } from "../../codec/core/internals.ts";
-import type { Codec, FieldPresence } from "../../codec/core/types.ts";
+import { createField, isConstantFallbackField, isFieldInstance } from "../../codec/core/field.ts";
+import { isRegisteredCodec, kernelOf, type Kernel } from "../../codec/core/internals.ts";
+import type { Codec, Field } from "../../codec/core/namespace.ts";
+import type { CodecOrField, FieldPresence } from "../../codec/core/types.ts";
 import { isObjectPrototype } from "../../shared/object.ts";
 import type { FieldRecord } from "./types.ts";
 
@@ -10,20 +11,47 @@ export interface ResolvedField {
   readonly source: string;
   readonly presence: FieldPresence;
   readonly fallback?: () => unknown;
+  readonly constantFallback: boolean;
+  hasCachedDefault: boolean;
+  cachedDefault: unknown;
   readonly codec: Codec<unknown, unknown>;
   readonly kernel: Kernel;
 }
 
 const resolvedFieldTables = new WeakMap<FieldRecord, readonly ResolvedField[]>();
 
-/** 解析（并按字段表引用记忆）模型字段：经 toField 统一规范化，并在定义期校验外部键唯一性 */
+/** 校验并原样接纳模型字段输入（必须为标准 Codec 或标准 Field 实例） */
+export function assertModelEntry(entry: unknown, key: string): CodecOrField {
+  if (isFieldInstance(entry) || isRegisteredCodec(entry)) {
+    return entry;
+  }
+  throw new TypeError(`Model field "${key}" must be a standard Modvia Codec or Field instance`);
+}
+
+/** 将模型字段转为标准 Field 实例 */
+export function entryToField(
+  entry: CodecOrField,
+  key: string,
+): Field<unknown, unknown, string | undefined, FieldPresence> {
+  if (isFieldInstance(entry)) return entry;
+  if (!isRegisteredCodec(entry)) {
+    throw new TypeError(`Model field "${key}" must be a standard Modvia Codec or Field instance`);
+  }
+  return createField({
+    codec: entry as Codec<unknown, unknown>,
+    source: undefined,
+    presence: "required",
+  });
+}
+
+/** 解析（并按字段表引用记忆）模型字段：在定义期校验外部键唯一性 */
 export function resolveFields(fields: FieldRecord): readonly ResolvedField[] {
   const cached = resolvedFieldTables.get(fields);
   if (cached !== undefined) return cached;
 
   const owners = new Map<string, string>();
   const resolved = Object.entries(fields).map(([key, entry]): ResolvedField => {
-    const field = toField(entry);
+    const field = entryToField(entry, key);
     const source = field.source ?? key;
     if (field.presence === "defaulted" && field.fallback === undefined) {
       throw new TypeError(`Defaulted field "${key}" is missing a default value resolver`);
@@ -33,14 +61,17 @@ export function resolveFields(fields: FieldRecord): readonly ResolvedField[] {
       throw new RangeError(`Duplicate field source "${source}" used by "${owner}" and "${key}"`);
     }
     owners.set(source, key);
-    return Object.freeze({
+    return {
       key,
       source,
       presence: field.presence,
       ...(field.fallback !== undefined ? { fallback: field.fallback } : {}),
+      constantFallback: isConstantFallbackField(field),
+      hasCachedDefault: false,
+      cachedDefault: undefined,
       codec: field.codec,
       kernel: kernelOf(field.codec),
-    });
+    };
   });
 
   const frozen = Object.freeze(resolved);
